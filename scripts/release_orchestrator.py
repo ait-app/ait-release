@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release Ait, verify its DMG, mirror it to COS, and update ait-web."""
+"""Release Ait, verify its COS mirror, and update website and server downloads."""
 
 import argparse
 import fcntl
@@ -15,13 +15,15 @@ import time
 from types import SimpleNamespace
 
 import cos_upload
+import server_download
 import website_release as website
 from workspace_config import load_workspaces
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "ait-app/ait"
 WORKFLOW = ".github/workflows/release.yml"
-REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web"}
+REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web",
+         "ait-server": "https://cnb.cool/ait-app/ait-server"}
 
 
 def command(arguments, cwd=None, check=True, capture=True):
@@ -60,11 +62,17 @@ def release_plan(version):
         "version": version, "tag": f"v{version}", "repository": REPOSITORY, "asset": asset,
         "config_file": str(ROOT / "config.toml"),
         "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
+        "server_directory": str(workspaces["ait-server"]),
         "cos_url": f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/{key}",
-        "steps": ["release-ait", "download-and-verify-dmg", "upload-and-verify-cos", "update-and-verify-ait-web"],
+        "steps": ["release-ait", "download-and-verify-dmg", "upload-and-verify-cos",
+                  "update-and-verify-ait-web", "update-and-verify-ait-server-download"],
         "website_files": list(website.FILES),
         "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
         "website_delivery": "validated local changes",
+        "server_download_files": list(server_download.FILES),
+        "server_download_checks": [" ".join(arguments) for arguments in server_download.CHECKS],
+        "server_download_check_directory": str(workspaces["ait-server"] / "web"),
+        "server_download_delivery": "validated local changes; commit and production deployment tracked separately",
     }
 
 
@@ -233,35 +241,46 @@ def verify_source(directory, commit, tag, output):
     command(["node", "scripts/verify-release-version.mjs", tag], cwd=output, capture=False)
 
 
-def prepare_website(directory, state, plan):
-    previous = state.get("website")
+def prepare_download_workspace(directory, state, plan, key, updater):
+    previous = state.get(key)
     changed = git(directory, "status", "--porcelain", "--untracked-files=normal")
     head = git(directory, "rev-parse", "HEAD")
     if changed:
         if previous is None or head != previous["base_commit"]:
-            raise ValueError("ait-web 存在已有改动，请先处理后再开始编排。")
-        website.validate_current(directory, previous["files"])
+            raise ValueError(f"{updater.WORKSPACE} 存在已有改动，请先处理后再开始编排。")
+        updater.validate_current(directory, previous["files"])
         status = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=normal"],
                                 cwd=directory, capture_output=True, check=True).stdout
         entries = [entry.decode() for entry in status.split(b"\0") if entry]
-        if any(entry[:2] != " M" or entry[3:] not in website.FILES for entry in entries):
-            raise ValueError("ait-web 含已暂存或编排之外的改动，已停止后续写入。")
+        if any(entry[:2] != " M" or entry[3:] not in updater.FILES for entry in entries):
+            raise ValueError(f"{updater.WORKSPACE} 含已暂存或编排之外的改动，已停止后续写入。")
         return
-    if git(directory, "branch", "--show-current") != "main":
-        raise ValueError("请先将 ait-web 切换到已同步的 main 分支。")
-    git(directory, "fetch", "origin", "main")
-    if head != git(directory, "rev-parse", "origin/main"):
-        raise ValueError("请先同步 ait-web 的 main 分支，再恢复编排。")
-    state["website"] = {"base_commit": head, "files": website.prepare(directory, plan["version"], plan["cos_url"])}
+    if git(directory, "branch", "--show-current") != updater.BRANCH:
+        raise ValueError(f"请先将 {updater.WORKSPACE} 切换到已同步的 {updater.BRANCH} 分支。")
+    git(directory, "fetch", "origin", updater.BRANCH)
+    if head != git(directory, "rev-parse", f"origin/{updater.BRANCH}"):
+        raise ValueError(f"请先同步 {updater.WORKSPACE} 的 {updater.BRANCH} 分支，再恢复编排。")
+    state[key] = {"base_commit": head, "files": updater.prepare(directory, plan["version"], plan["cos_url"])}
+
+
+def prepare_website(directory, state, plan):
+    prepare_download_workspace(directory, state, plan, "website", website)
+
+
+def prepare_server_download(directory, state, plan):
+    prepare_download_workspace(directory, state, plan, "server_download", server_download)
 
 
 def summary(state):
-    value = {key: item for key, item in state.items() if key != "website"}
-    if "website" in state:
-        value["website"] = {"base_commit": state["website"]["base_commit"],
-                            "files": list(state["website"]["files"]),
-                            "validated": state["website"].get("validated", False),
-                            "delivery": "validated local changes" if state["website"].get("validated") else "pending"}
+    value = {key: item for key, item in state.items() if key not in ("website", "server_download")}
+    for key in ("website", "server_download"):
+        step = state.get(key, {})
+        value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
+                      "validated": step.get("validated", False),
+                      "delivery": "validated local changes" if step.get("validated") else "pending"}
+    value["server_download"]["production_deployment"] = "not-managed-by-orchestrator"
+    if value.get("phase") == "complete" and not all(value[key]["validated"] for key in ("website", "server_download")):
+        value["phase"] = "download-links-pending"
     return value
 
 
@@ -273,8 +292,8 @@ def execute(args, github=None):
     state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
     if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
         raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
-    ait, web = Path(plan["ait_directory"]), Path(plan["website_directory"])
-    for name, repo in (("ait", ait), ("ait-web", web)):
+    ait, web, server = (Path(plan[key]) for key in ("ait_directory", "website_directory", "server_directory"))
+    for name, repo in (("ait", ait), ("ait-web", web), ("ait-server", server)):
         if git(repo, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != REPOS[name]:
             raise ValueError(f"{name} 的工作目录或 origin 与约定不符。")
     if git(ait, "status", "--porcelain", "--untracked-files=normal"):
@@ -284,6 +303,7 @@ def execute(args, github=None):
     github = github or GitHub()
     github.require_latest(plan["version"])
     prepare_website(web, state, plan)
+    prepare_server_download(server, state, plan)
     git(ait, "fetch", "origin", "main")
     refs = git(ait, "ls-remote", "--tags", "origin", f"refs/tags/{plan['tag']}", f"refs/tags/{plan['tag']}^{{}}")
     tags = {line.split()[1]: line.split()[0] for line in refs.splitlines()}
@@ -342,15 +362,28 @@ def execute(args, github=None):
 
     github.require_latest(plan["version"])
     prepare_website(web, state, plan)
+    prepare_server_download(server, state, plan)
+    state["website"]["validated"] = False
+    state["server_download"]["validated"] = False
     write_json(state_path, state)  # Persist the complete patch before its first file is written.
     website.apply(web, state["website"]["files"])
-    state["website"]["validated"] = False
     state["phase"] = "website-updated"
     write_json(state_path, state)
     for arguments in (["npm", "ci"], ["npm", "run", "check"], ["npm", "run", "build"], ["npm", "run", "verify"]):
         command(arguments, cwd=web, capture=False)
     website.verify_build(web, plan["version"], plan["cos_url"])
     state["website"]["validated"] = True
+    state["phase"] = "website-validated"
+    write_json(state_path, state)
+
+    print("同步 ait-server 登录页下载链接与版本，并验证构建。", flush=True)
+    server_download.apply(server, state["server_download"]["files"])
+    state["phase"] = "server-download-updated"
+    write_json(state_path, state)
+    for arguments in server_download.CHECKS:
+        command(arguments, cwd=server / "web", capture=False)
+    server_download.verify_build(server, plan["version"], plan["cos_url"])
+    state["server_download"]["validated"] = True
     state["phase"] = "complete"
     write_json(state_path, state)
     write_json(directory / "report.json", summary(state))

@@ -10,7 +10,7 @@ cp config.toml.example config.toml
 
 编辑 `config.toml` 的 `[workspaces]` 即可调整三个仓库的位置。模板 [config.toml.example](config.toml.example) 默认使用同级目录；也支持绝对路径、`~/` 和含空格的目录。相对路径以 `config.toml` 所在目录为基准，与命令运行时的当前目录无关。发布编排和 CNB 入口统一读取该文件，缺失或配置错误会给出提示。`config.toml` 已被 Git 忽略，本仓库只维护示例模板。
 
-ait 正式版的完整链路见 [发布编排](docs/ait-release.md)：发布 ait → 下载并校验 DMG → 上传 COS → 更新并验证 ait-web。
+ait 正式版的完整链路见 [发布编排](docs/ait-release.md)：发布 ait → 下载并校验 DMG → 上传 COS → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。
 
 ```sh
 ./scripts/release plan 0.2.0
@@ -18,7 +18,7 @@ ait 正式版的完整链路见 [发布编排](docs/ait-release.md)：发布 ait
 ./scripts/release status 0.2.0
 ```
 
-版本号仅为示例。`plan` 离线预览；`run` 执行发布并支持恢复，最终生成已验证的本地官网修改。
+版本号仅为示例。`plan` 离线预览；`run` 执行发布并支持恢复，最终生成两个仓库已验证的本地下载入口修改。随后分别提交并合入默认分支；官网部署、服务端镜像发布和生产部署的实际完成状态分别记录。
 
 COS 的固定入口是 `./scripts/cos`，目标配置在 [config/cos.json](config/cos.json)。首次使用请按 [COS 设置说明](docs/cos.md) 创建发布子用户、绑定权限并在本机配置密钥。
 

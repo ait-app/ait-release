@@ -1,19 +1,16 @@
 """Prepare and apply the versioned macOS download update in ait-web."""
 
-import hashlib
-from pathlib import Path
 import re
-import tempfile
-import os
 
+import release_files
+from release_files import digest
+
+WORKSPACE = "ait-web"
+BRANCH = "main"
 SITE = "src/lib/site.ts"
 PAGE = "src/pages/[lang]/download.astro"
 DOCS = ("content/docs/zh/platforms.md", "content/docs/en/platforms.md")
 FILES = (SITE, PAGE, *DOCS)
-
-
-def digest(content):
-    return hashlib.sha256(content.encode()).hexdigest()
 
 
 def stable_version(version):
@@ -60,33 +57,11 @@ def prepare(directory, version, url):
 
 
 def validate_current(directory, changes):
-    if set(changes) != set(FILES):
-        raise ValueError("官网更新记录不完整，请核对编排状态。")
-    for name, change in changes.items():
-        if digest(change["content"]) != change["after"]:
-            raise ValueError("官网更新记录的内容校验失败。")
-        current = digest((directory / name).read_text())
-        if current not in (change["before"], change["after"]):
-            raise ValueError(f"{name} 存在编排之外的改动，已保留当前文件。")
+    release_files.validate_current(directory, changes, FILES)
 
 
 def apply(directory, changes):
-    # Validate the complete set before writing. A partial write can be resumed.
-    validate_current(directory, changes)
-    for name, change in changes.items():
-        path = directory / name
-        if digest(path.read_text()) == change["after"]:
-            continue
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
-                temporary = Path(stream.name)
-                os.chmod(temporary, path.stat().st_mode & 0o777)
-                stream.write(change["content"])
-            os.replace(temporary, path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+    release_files.apply(directory, changes, FILES)
 
 
 def verify_build(directory, version, url):

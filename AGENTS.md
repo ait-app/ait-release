@@ -2,7 +2,7 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本、将发布 DMG 同步至 COS、更新官网到该镜像，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG → 上传并验证 COS → 更新并验证 ait-web；官网部署状态单独报告。
+发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG → 上传并验证 COS → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都同步这两个仓库；官网与服务端生产部署状态分别报告。
 
 ## 仓库与目录
 
@@ -25,8 +25,8 @@
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
-4. 先完成并验证发布产物，再上传 COS；公开下载检查成功后，使用上传命令输出的 URL 更新官网链接。跨仓库改动分别检查 diff、验证并提交。
-5. 交付时列出各组件版本、源 commit、Release/流水线地址、COS URL 与 SHA-256，以及网站链接验证结果。发布、上传、官网更新和生产部署分别报告实际完成状态。
+4. 先完成并验证发布产物，再上传 COS；公开下载检查成功后，使用上传命令输出的 URL 同步 ait-web 与 ait-server 登录页的 URL 和显示版本。跨仓库改动分别检查 diff、验证、提交并合入各自默认分支。
+5. 交付时列出各组件版本、源 commit、Release/流水线地址、COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
 
 ## 平台访问
 
@@ -35,14 +35,14 @@
 - 腾讯云 COS：统一使用本仓库 `./scripts/cos`；目标唯一配置是 `config/cos.json`。凭据使用 COS 环境变量或本仓库 `.env.cos`。先 `./scripts/cos check`，再执行上传。
 - 凭据通过本机交互命令配置；日志和交付材料只记录配置状态、错误码与请求 ID。`.env.cos`、token 和签名 URL 中的认证参数留在本地。
 
-## 官网下载链接
+## 下载入口
 
 更新国内 macOS DMG 入口时，核对以下位置的版本、文件名与 URL；文件路径相对配置中对应的项目工作区：
 
 - ait-web 的 `src/lib/site.ts`：`product.macDmgMirror.url` 与 `version`。
 - ait-web 的 `src/pages/[lang]/download.astro`：macOS 主下载按钮使用 `product.macDmgMirror.url`。
 - ait-web 的 `content/docs/zh/platforms.md` 与 `content/docs/en/platforms.md`。
-- ait-server 的 `web/src/views/LoginView.vue`：服务端登录页也有国内 DMG 链接；本次包含该入口更新时同步处理。
+- ait-server 的 `web/src/views/LoginView.vue`：每次桌面 release 必须同步国内 DMG URL 与可见版本，并验证构建后的登录页 bundle。
 
 在以上仓库搜索本次旧文件名，确认相关入口都已处理。服务端内的 `web/` 是 ait-server 前端，官网项目使用配置中的 ait-web 工作区。
 
