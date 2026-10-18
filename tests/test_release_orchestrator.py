@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_orchestrator as release
+import server_download
 import website_release as website
 
 SHA = "a" * 40
@@ -79,6 +80,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.root.mkdir()
         self.ait = self.parent / "client source"
         self.web = self.parent / "website checkout"
+        self.server = self.parent / "server"
         (self.root / "config.toml").write_text(
             '[workspaces]\nait = "../client source"\nait-server = "../server"\nait-web = "../website checkout"\n'
         )
@@ -89,6 +91,10 @@ class ReleaseFlowTests(unittest.TestCase):
             root_patch.start()
             self.addCleanup(root_patch.stop)
         self.original = website_fixture(self.web)
+        login = self.server / server_download.LOGIN
+        login.parent.mkdir(parents=True)
+        self.original_login = '<a class="button login-download" href="' + OLD_URL.replace("0.1.3", "0.1.4") + '"><small>v0.1.4 · Apple 芯片</small></a>\n'
+        login.write_text(self.original_login)
         self.events = []
         self.plan = release.release_plan("0.2.0")
         self.github = FakeGitHub(self.plan, self.events)
@@ -96,10 +102,14 @@ class ReleaseFlowTests(unittest.TestCase):
         self.tag_exists = False
         self.fail_cos = False
         self.fail_build = False
+        self.fail_server_build = False
 
     def git(self, directory, *arguments):
         if arguments == ("remote", "get-url", "origin"):
-            return release.REPOS["ait" if directory == self.ait else "ait-web"] + ".git"
+            name = {self.ait: "ait", self.web: "ait-web", self.server: "ait-server"}[directory]
+            return release.REPOS[name] + ".git"
+        if arguments == ("branch", "--show-current"):
+            return "master" if directory == self.server else "main"
         if arguments[0] == "status":
             return ""
         if arguments[0] == "ls-remote":
@@ -112,9 +122,17 @@ class ReleaseFlowTests(unittest.TestCase):
         return ""
 
     def command(self, arguments, **kwargs):
-        if arguments[0] == "npm":
-            self.events.append(" ".join(arguments))
+        if arguments[0] in ("npm", "npx"):
+            is_server = kwargs.get("cwd") == self.server / "web"
+            self.events.append(("server: " if is_server else "") + " ".join(arguments))
             if arguments == ["npm", "run", "build"]:
+                if is_server:
+                    if self.fail_server_build:
+                        raise ValueError("injected server build failure")
+                    target = self.server / "web/dist/assets/LoginView-fixture.js"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(f'"{self.plan["cos_url"]}"; "v0.2.0 · Apple 芯片"')
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
                 if self.fail_build:
                     raise ValueError("injected website build failure")
                 for language in ("zh", "en"):
@@ -150,6 +168,8 @@ class ReleaseFlowTests(unittest.TestCase):
     def test_full_flow_publishes_then_downloads_then_mirrors_then_updates(self):
         self.assertEqual(self.plan["ait_directory"], str(self.ait))
         self.assertEqual(self.plan["website_directory"], str(self.web))
+        self.assertEqual(self.plan["server_directory"], str(self.server))
+        self.assertIn("update-and-verify-ait-server-download", self.plan["steps"])
         result = self.execute()
         self.assertEqual(result["phase"], "complete")
         self.assertLess(self.events.index("publish"), self.events.index("download"))
@@ -160,6 +180,11 @@ class ReleaseFlowTests(unittest.TestCase):
         for name in (website.SITE, *website.DOCS):
             self.assertIn(self.plan["cos_url"], (self.web / name).read_text())
         self.assertTrue(result["website"]["validated"])
+        self.assertTrue(result["server_download"]["validated"])
+        self.assertEqual(result["server_download"]["production_deployment"], "not-managed-by-orchestrator")
+        self.assertLess(self.events.index("npm run verify"), self.events.index("server: npm ci"))
+        self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
+        self.assertIn("v0.2.0 ·", (self.server / server_download.LOGIN).read_text())
 
     def test_cos_failure_preserves_website_and_resume_reuses_tag_and_release(self):
         self.fail_cos = True
@@ -167,6 +192,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         for name, content in self.original.items():
             self.assertEqual((self.web / name).read_text(), content)
+        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_cos = False
         self.assertEqual(self.execute()["phase"], "complete")
         self.assertEqual(self.events.count("push-tag"), 1)
@@ -178,6 +204,52 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertNotIn("cos", self.events)
         self.assertEqual((self.web / website.SITE).read_text(), self.original[website.SITE])
+        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
+
+    def test_server_validation_failure_prevents_complete_and_can_resume(self):
+        self.fail_server_build = True
+        with self.assertRaisesRegex(ValueError, "server build failure"):
+            self.execute()
+        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
+        self.assertEqual(state["phase"], "server-download-updated")
+        self.assertTrue(state["website"]["validated"])
+        self.assertFalse(state["server_download"]["validated"])
+        self.fail_server_build = False
+        result = self.execute()
+        self.assertEqual(result["phase"], "complete")
+        self.assertTrue(result["server_download"]["validated"])
+        self.assertEqual(self.events.count("push-tag"), 1)
+        self.assertEqual(self.events.count("publish"), 1)
+
+    def test_newer_server_download_stops_before_tag_or_release(self):
+        login = self.server / server_download.LOGIN
+        login.write_text(self.original_login.replace("0.1.4", "0.3.0"))
+        with self.assertRaisesRegex(ValueError, "ait-server.*更新的版本"):
+            self.execute()
+        self.assertNotIn("push-tag", self.events)
+        self.assertNotIn("publish", self.events)
+        self.assertIn("0.3.0", login.read_text())
+
+    def test_legacy_complete_requires_server_validation_and_can_be_resumed(self):
+        self.execute()
+        path = self.root / "artifacts/releases/v0.2.0/state.json"
+        state = json.loads(path.read_text())
+        del state["server_download"]
+        path.write_text(json.dumps(state))
+        result = release.summary(state)
+        self.assertEqual(result["phase"], "download-links-pending")
+        self.assertFalse(result["server_download"]["validated"])
+        result = self.execute()
+        self.assertEqual(result["phase"], "complete")
+        self.assertTrue(result["server_download"]["validated"])
+        self.assertEqual(self.events.count("push-tag"), 1)
+
+    def test_summary_does_not_disclose_recorded_file_contents(self):
+        self.execute()
+        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
+        result = release.summary(state)
+        self.assertEqual(result["server_download"]["files"], list(server_download.FILES))
+        self.assertNotIn("<small>", json.dumps(result))
 
     def test_replaced_assets_stop_resume(self):
         self.fail_cos = True
