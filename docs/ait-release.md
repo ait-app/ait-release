@@ -5,13 +5,13 @@
 ```mermaid
 flowchart LR
   A[ait 标签与构建] --> B[发布 GitHub Release]
-  B --> C[下载并校验 DMG]
+  B --> C[下载并校验 DMG 与 daemon 归档]
   C --> D[上传 COS 并验证公开地址]
   D --> E[更新 ait-web 并验证构建]
   E --> F[同步 ait-server 登录页下载入口并验证构建]
 ```
 
-此编排对应 ait 的正式桌面版本、官网和服务端登录页的 macOS Apple Silicon 下载入口。两个仓库的 URL 与可见版本每次一起同步。ait-server 镜像版本与生产部署按自己的流程发布，执行记录分别说明源码验证和部署状态。
+此编排对应 ait 的正式桌面版本、官网和服务端登录页的 macOS Apple Silicon 下载入口，以及官网独立 daemon 文档中的 Linux x86_64、macOS Apple Silicon 下载链接。两个仓库的 URL 与可见版本每次一起同步。ait-server 镜像版本与生产部署按自己的流程发布，执行记录分别说明源码验证和部署状态。
 
 ## 准备发布源码
 
@@ -51,23 +51,24 @@ flowchart LR
 
 确认三个仓库与远端、源码版本、两个下载入口工作区和 COS 鉴权后，锁定源 commit 并保存状态。服务端入口结构、当前 URL 与版本在创建标签前检查；已有更高版本或无法识别的结构会停止本次编排。若 `v<version>` 不存在，推送该 commit 的标签以触发 `.github/workflows/release.yml`。已有标签必须指向同一个 commit。
 
-等待该发布构建成功。使用 `BUILD-INFO.json` 中的源 commit、标签、版本和工作流地址核对来源，并检查该工作流确实属于 ait 的 release 工作流。Release 必须同时有唯一且非空的 DMG、`SHA256SUMS`、`BUILD-INFO.json`。
+等待该发布构建成功。使用 `BUILD-INFO.json` 中的源 commit、标签、版本和工作流地址核对来源，并检查该工作流确实属于 ait 的 release 工作流。Release 必须同时有唯一且非空的 DMG、两个独立 daemon 归档、`SHA256SUMS`、`BUILD-INFO.json`。独立 daemon 归档由包含 ADR-158 的 ait release 工作流生成；更早版本没有这两个附件，不能用本编排补跑。
 
 ait 的现有工作流默认创建 Draft Release。上述检查通过后，编排将其发布为正式版并核验公开状态。已有正式 Release 直接复核使用。GitHub 若已有更高正式版本，则停止更新旧版本。
 
-### 2. 下载 DMG
+### 2. 下载 DMG 与独立 daemon
 
-从**指定标签**下载以下三个附件到临时目录，逐项核对成功后才保存到本次产物目录：
+从**指定标签**下载以下附件到临时目录，逐项核对成功后才保存到本次产物目录：
 
 - `Ait-<version>-macos-arm64.dmg`。
+- `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz`。
 - `SHA256SUMS`。
 - `BUILD-INFO.json`。
 
-DMG 和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub API digest 也需一致。下载前后复核附件 ID 等信息，避免在附件替换过程中混用不同构建。
+DMG、两个 daemon 归档和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub API digest 也需一致。下载前后复核附件 ID 等信息，避免在附件替换过程中混用不同构建。
 
 ### 3. 上传 COS
 
-复用 `scripts/cos_upload.py` 的固定目标、凭据、分块上传和防覆盖逻辑。上传时传入已验证的 DMG SHA-256；同名相同内容可复用，冲突时停止。只有 COS 对象元数据与匿名下载地址均验证成功，才开始修改两个仓库的下载入口。
+复用 `scripts/cos_upload.py` 的固定目标、凭据、分块上传和防覆盖逻辑。按 DMG、Linux daemon、macOS daemon 的顺序逐个上传，每个对象传入 `SHA256SUMS` 中已验证的 SHA-256；同名相同内容可复用，任一冲突即停止，后续对象不再上传。只有全部 COS 对象的元数据与匿名下载地址均验证成功，才开始修改两个仓库的下载入口。
 
 ### 4. 更新 ait-web
 
@@ -76,10 +77,11 @@ DMG 和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub
 - `src/lib/site.ts` 的 `macDmgMirror.url` 与 `version`。
 - `src/pages/[lang]/download.astro` 的 macOS 主下载按钮，使其使用 `product.macDmgMirror.url`。
 - `content/docs/zh/platforms.md`、`content/docs/en/platforms.md` 的 DMG 版本与链接。
+- `content/docs/zh/daemon.md`、`content/docs/en/daemon.md` 的独立 daemon 下载表（GitHub 与 COS 链接）、`VERSION=` 与 `v<version>` 标签。两份文档的当前版本必须一致，且不高于本次版本；它与 DMG 入口的旧版本分别核对。
 
-Linux 仍使用 GitHub Release 的下载入口。官网已指向更高版本或文件结构无法识别时停止，保留现有内容。
+Linux 桌面仍使用 GitHub Release 的下载入口。官网已指向更高版本或文件结构无法识别时停止，保留现有内容。
 
-更新后执行 `npm ci`、`npm run check`、`npm run build`、`npm run verify`，并额外核对生成的中英文下载页中主下载按钮的 COS URL、显示版本和两份平台文档。
+更新后执行 `npm ci`、`npm run check`、`npm run build`、`npm run verify`，并额外核对生成的中英文下载页中主下载按钮的 COS URL、显示版本、两份平台文档，以及两份独立 daemon 文档中的四个下载链接与版本。
 
 ### 5. 同步 ait-server 登录页下载入口
 
@@ -100,7 +102,7 @@ Linux 仍使用 GitHub Release 的下载入口。官网已指向更高版本或�
 
 ## 恢复与记录
 
-本次执行记录位于 `artifacts/releases/v<version>/state.json`，可读交付报告为同目录的 `report.json`；DMG 与校验文件也保存在该目录，均已被 Git 忽略。状态记录包含版本、源 commit、工作流地址、Release 地址、附件指纹、SHA-256、COS URL、两个入口的基线 commit 和验证结果。旧记录若缺少服务端入口验证，即使原状态为 `complete`，`status` 也显示 `download-links-pending`；运行同版本 `run` 补齐验证。
+本次执行记录位于 `artifacts/releases/v<version>/state.json`，可读交付报告为同目录的 `report.json`；DMG 与校验文件也保存在该目录，均已被 Git 忽略。状态记录包含版本、源 commit、工作流地址、Release 地址、附件指纹、各附件 SHA-256（`checksums`）、DMG 与 daemon 的 COS 结果（`cos`、`daemon_cos`）、两个入口的基线 commit 和验证结果。旧记录若缺少服务端入口验证，即使原状态为 `complete`，`status` 也显示 `download-links-pending`；运行同版本 `run` 补齐验证。
 
 失败后重新执行同一版本的 `run` 命令。每次会复核已有标签、构建、附件和 COS 内容，并重新校验本地文件；已发布 Release 不重复创建，已有相同 COS 对象不覆盖。工作流失败时停止，按其失败日志修复或重跑对应工作流，成功后再恢复。默认等待构建最多三小时，可用 `--wait-seconds` 调整。
 

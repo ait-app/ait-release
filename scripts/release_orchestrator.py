@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release Ait, verify its COS mirror, and update website and server downloads."""
+"""Release Ait, mirror its DMG and standalone daemons to COS, and update downloads."""
 
 import argparse
 import fcntl
@@ -57,14 +57,16 @@ def release_plan(version):
     workspaces = load_workspaces(ROOT)
     target = cos_upload.target()
     asset = f"Ait-{version}-macos-arm64.dmg"
-    key = target["key_prefix"] + asset
+    base = f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/{target['key_prefix']}"
+    daemons = website.daemon_assets(version)
     return {
         "version": version, "tag": f"v{version}", "repository": REPOSITORY, "asset": asset,
+        "daemon_assets": daemons, "daemon_cos_urls": {name: base + name for name in daemons},
         "config_file": str(ROOT / "config.toml"),
         "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
         "server_directory": str(workspaces["ait-server"]),
-        "cos_url": f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/{key}",
-        "steps": ["release-ait", "download-and-verify-dmg", "upload-and-verify-cos",
+        "cos_url": base + asset,
+        "steps": ["release-ait", "download-and-verify-assets", "upload-and-verify-cos",
                   "update-and-verify-ait-web", "update-and-verify-ait-server-download"],
         "website_files": list(website.FILES),
         "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
@@ -74,6 +76,14 @@ def release_plan(version):
         "server_download_check_directory": str(workspaces["ait-server"] / "web"),
         "server_download_delivery": "validated local changes; commit and production deployment tracked separately",
     }
+
+
+def mirrored_assets(plan):
+    return (plan["asset"], *plan["daemon_assets"])
+
+
+def release_assets(plan):
+    return (*mirrored_assets(plan), "SHA256SUMS", "BUILD-INFO.json")
 
 
 def asset_fingerprint(release, names):
@@ -102,7 +112,7 @@ def checksum_for(text, filename):
 
 def verify_download(directory, plan, fingerprint, source_commit):
     sums = (directory / "SHA256SUMS").read_text()
-    for name in (plan["asset"], "BUILD-INFO.json"):
+    for name in (*mirrored_assets(plan), "BUILD-INFO.json"):
         with (directory / name).open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if actual != checksum_for(sums, name):
@@ -117,7 +127,7 @@ def verify_download(directory, plan, fingerprint, source_commit):
                 raise ValueError(f"GitHub API digest 校验失败：{name}")
     info = json.loads((directory / "BUILD-INFO.json").read_text())
     validate_build_info(info, plan, source_commit)
-    return checksum_for(sums, plan["asset"])
+    return {name: checksum_for(sums, name) for name in mirrored_assets(plan)}
 
 
 def validate_build_info(info, plan, source_commit):
@@ -178,7 +188,7 @@ class GitHub:
 
     def wait_ready(self, plan, source_commit, directory, timeout, interval, progress):
         deadline = time.monotonic() + timeout
-        names = (plan["asset"], "SHA256SUMS", "BUILD-INFO.json")
+        names = release_assets(plan)
         last = None
         while time.monotonic() < deadline:
             release = self.release(plan["tag"])
@@ -330,7 +340,7 @@ def execute(args, github=None):
         print(f"ait 构建：{run['status']} {run.get('conclusion') or ''} {run['html_url']}", flush=True)
 
     release, run = github.wait_ready(plan, source, directory, args.wait_seconds, args.poll_seconds, progress)
-    names = (plan["asset"], "SHA256SUMS", "BUILD-INFO.json")
+    names = release_assets(plan)
     fingerprint = asset_fingerprint(release, names)
     if state.get("assets") is not None and state["assets"] != fingerprint:
         raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
@@ -340,24 +350,30 @@ def execute(args, github=None):
     state.update(phase="github-published", release_url=published["html_url"], assets=fingerprint)
     write_json(state_path, state)
 
-    print("下载并校验本次 DMG、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
+    print("下载并校验本次 DMG、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         staging = Path(temporary)
         github.download(plan["tag"], names, staging)
-        digest = verify_download(staging, plan, fingerprint, source)
+        digests = verify_download(staging, plan, fingerprint, source)
         if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
             raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
         for name in names:
             os.replace(staging / name, directory / name)
-    state.update(phase="download-verified", sha256=digest)
+    state.update(phase="download-verified", sha256=digests[plan["asset"]], checksums=digests)
     write_json(state_path, state)
 
+    # Upload one object at a time so a same-name conflict stops before later assets.
     print("上传 COS 并校验公开下载地址。", flush=True)
-    upload = cos_upload.upload_plan(directory / plan["asset"], plan["version"], digest)
-    if upload["url"] != plan["cos_url"]:
-        raise ValueError("COS 目标在运行期间发生变化。")
-    mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload)
-    state.update(phase="cos-verified", cos={key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")})
+    urls = {plan["asset"]: plan["cos_url"], **plan["daemon_cos_urls"]}
+    mirrors = {}
+    for name in mirrored_assets(plan):
+        upload = cos_upload.upload_plan(directory / name, plan["version"], digests[name])
+        if upload["url"] != urls[name]:
+            raise ValueError("COS 目标在运行期间发生变化。")
+        mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload)
+        mirrors[name] = {key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")}
+    state.update(phase="cos-verified", cos=mirrors[plan["asset"]],
+                 daemon_cos={name: mirrors[name] for name in plan["daemon_assets"]})
     write_json(state_path, state)
 
     github.require_latest(plan["version"])

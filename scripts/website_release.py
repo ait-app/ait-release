@@ -1,4 +1,4 @@
-"""Prepare and apply the versioned macOS download update in ait-web."""
+"""Prepare and apply the versioned macOS and standalone daemon downloads in ait-web."""
 
 import re
 
@@ -10,13 +10,46 @@ BRANCH = "main"
 SITE = "src/lib/site.ts"
 PAGE = "src/pages/[lang]/download.astro"
 DOCS = ("content/docs/zh/platforms.md", "content/docs/en/platforms.md")
-FILES = (SITE, PAGE, *DOCS)
+DAEMON_DOCS = ("content/docs/zh/daemon.md", "content/docs/en/daemon.md")
+FILES = (SITE, PAGE, *DOCS, *DAEMON_DOCS)
+DAEMON_TARGETS = ("linux-x64", "macos-arm64")
+RELEASE_DOWNLOAD = "https://github.com/ait-app/ait/releases/download"
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
 
 
 def stable_version(version):
     if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
         raise ValueError("官网正式版编排的版本格式为 X.Y.Z，可带 v 前缀。")
     return tuple(map(int, version.split(".")))
+
+
+def daemon_assets(version):
+    return [f"Ait-{version}-daemon-{target}.tar.gz" for target in DAEMON_TARGETS]
+
+
+def daemon_links(version, url):
+    # Daemon archives share the DMG's COS bucket and prefix.
+    mirror = url.rsplit("/", 1)[0]
+    return [link for name in daemon_assets(version)
+            for link in (f"{RELEASE_DOWNLOAD}/v{version}/{name}", f"{mirror}/{name}")]
+
+
+def prepare_daemon_docs(content, version, url):
+    markers = rf"VERSION=({VERSION})\b|Ait-({VERSION})-daemon-|/download/v({VERSION})/"
+    found = {next(filter(None, match.groups())) for name in DAEMON_DOCS
+             for match in re.finditer(markers, content[name])}
+    if len(found) != 1:
+        raise ValueError("ait-web 的独立 daemon 文档版本不唯一或结构发生变化，请先核对。")
+    old = found.pop()
+    if stable_version(old) > stable_version(version):
+        raise ValueError("官网 daemon 文档已指向更新的版本，停止覆盖下载入口。")
+    for name in DAEMON_DOCS:
+        text = re.sub(rf"\bVERSION={re.escape(old)}\b", f"VERSION={version}", content[name])
+        text = text.replace(f"Ait-{old}-daemon-", f"Ait-{version}-daemon-")
+        text = re.sub(rf"(?<![0-9A-Za-z.])v{re.escape(old)}(?![0-9A-Za-z.])", f"v{version}", text)
+        if f"VERSION={version}" not in text or not all(link in text for link in daemon_links(version, url)):
+            raise ValueError(f"{name} 缺少 VERSION 或 GitHub/COS 下载链接，请先核对。")
+        content[name] = text
 
 
 def prepare(directory, version, url):
@@ -52,6 +85,7 @@ def prepare(directory, version, url):
         content[name], count = re.subn(link, lambda m: f"{m[1]}v{version}{m[2]}{url}{m[3]}", content[name])
         if count != 1:
             raise ValueError(f"{name} 的版本与下载配置不一致，请先核对。")
+    prepare_daemon_docs(content, version, url)
     return {name: {"before": digest((directory / name).read_text()), "after": digest(text), "content": text}
             for name, text in content.items()}
 
@@ -74,3 +108,6 @@ def verify_build(directory, version, url):
         platforms = (directory / "dist" / language / "docs/platforms/index.html").read_text()
         if url not in platforms or f"v{version}" not in platforms:
             raise ValueError(f"{language} 平台文档未生成本次 COS 链接及版本。")
+        daemon = (directory / "dist" / language / "docs/daemon/index.html").read_text()
+        if not all(f'href="{link}"' in daemon for link in daemon_links(version, url)) or f"v{version}" not in daemon:
+            raise ValueError(f"{language} 独立 daemon 文档未生成本次 GitHub/COS 下载链接及版本。")

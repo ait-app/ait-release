@@ -66,6 +66,8 @@ gh release download v0.2.0 --repo ait-app/ait \
   --version 0.2.0
 ```
 
+独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 [发布编排](ait-release.md) 自动依次上传 DMG 与两个归档，无需手动执行。
+
 成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。将这些信息记入本次发布报告，并按 [AGENTS.md](../AGENTS.md) 更新对应下载链接。
 
 ## 校验、重试与权限
