@@ -10,6 +10,22 @@ import server_download as server
 
 OLD_URL = "https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/Ait-0.1.4-macos-arm64.dmg"
 URL = OLD_URL.replace("0.1.4", "0.2.0")
+DYNAMIC_LOGIN = """<script setup lang="ts">
+const downloadVersion = ref('')
+async function loadDownloadVersion() {
+  const release = await request<{ version?: unknown } | null>('/v1/downloads/macos/latest', {
+    public: true,
+  })
+  if (typeof release?.version === 'string') {
+    downloadVersion.value = release.version.trim().replace(/^v/i, '')
+  }
+}
+onMounted(loadDownloadVersion)
+</script>
+<a class="button login-download" :href="apiUrl('/v1/downloads/macos')">
+<small>{{ downloadVersion ? `v${downloadVersion} · Apple 芯片` : 'Apple 芯片' }}</small>
+</a>
+"""
 
 
 class ServerDownloadTests(unittest.TestCase):
@@ -31,6 +47,37 @@ class ServerDownloadTests(unittest.TestCase):
         self.assertEqual(self.login.stat().st_mode & 0o777, 0o640)
         repeated = server.prepare(self.root, "0.2.0", URL)
         self.assertEqual(repeated[server.LOGIN]["before"], repeated[server.LOGIN]["after"])
+
+    def test_manifest_backed_entry_remains_dynamic_for_every_release(self):
+        self.login.write_text(DYNAMIC_LOGIN)
+        for version in ("0.2.0", "0.2.1"):
+            changes = server.prepare(self.root, version, URL.replace("0.2.0", version))
+            self.assertEqual(changes[server.LOGIN]["before"], changes[server.LOGIN]["after"])
+            server.apply(self.root, changes)
+            self.assertEqual(self.login.read_text(), DYNAMIC_LOGIN)
+            self.assertEqual(server.mode(self.root), "manifest-api")
+
+    def test_incomplete_or_mixed_dynamic_entry_is_rejected(self):
+        for source in (DYNAMIC_LOGIN.replace("/v1/downloads/macos/latest", "/v1/other"),
+                       DYNAMIC_LOGIN.replace("onMounted(loadDownloadVersion)", ""),
+                       DYNAMIC_LOGIN.replace("`v${downloadVersion} · Apple 芯片`", "'v0.1.4 · Apple 芯片'"),
+                       DYNAMIC_LOGIN.replace(':href=', f'href="{OLD_URL}" :href=')):
+            self.login.write_text(source)
+            with self.assertRaises(ValueError):
+                server.prepare(self.root, "0.2.0", URL)
+            self.assertEqual(self.login.read_text(), source)
+
+    def test_dynamic_bundle_requires_both_download_and_version_routes(self):
+        self.login.write_text(DYNAMIC_LOGIN)
+        bundle = self.root / "web/dist/assets/LoginView-fixture.js"
+        bundle.parent.mkdir(parents=True)
+        good = '"/v1/downloads/macos/latest"; "/v1/downloads/macos"; "Apple 芯片"'
+        bundle.write_text(good)
+        server.verify_build(self.root, "0.2.0", URL)
+        for bad in (good.replace("/v1/downloads/macos/latest", "wrong"), good.replace('"/v1/downloads/macos"', '"wrong"')):
+            bundle.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "构建产物"):
+                server.verify_build(self.root, "0.2.0", URL)
 
     def test_mismatched_url_and_display_version_and_newer_versions_are_preserved(self):
         for source in (self.original.replace("v0.1.4", "v0.1.3"), self.original.replace("0.1.4", "0.3.0")):
