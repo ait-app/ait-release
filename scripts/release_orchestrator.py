@@ -359,15 +359,24 @@ def execute(args, github=None):
     state.update(phase="github-published", release_url=published["html_url"], assets=fingerprint)
     write_json(state_path, state)
 
-    print("下载并校验本次 DMG、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
-    with tempfile.TemporaryDirectory(dir=directory) as temporary:
-        staging = Path(temporary)
-        github.download(plan["tag"], names, staging)
-        digests = verify_download(staging, plan, fingerprint, source)
+    print("核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
+    try:
+        if not all(re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or "") for item in fingerprint.values()):
+            raise ValueError("附件缺少远端 SHA-256 digest，本次重新下载。")
+        digests = verify_download(directory, plan, fingerprint, source)
+    except (OSError, ValueError):
+        with tempfile.TemporaryDirectory(dir=directory) as temporary:
+            staging = Path(temporary)
+            github.download(plan["tag"], names, staging)
+            digests = verify_download(staging, plan, fingerprint, source)
+            if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
+                raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
+            for name in names:
+                os.replace(staging / name, directory / name)
+    else:
         if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
-            raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
-        for name in names:
-            os.replace(staging / name, directory / name)
+            raise ValueError("复核缓存期间 GitHub 附件发生变化，已停止上传。")
+        print("本地文件与当前 Release 的摘要、大小及来源一致，复用已校验产物。", flush=True)
     state.update(phase="download-verified", sha256=digests[plan["asset"]], checksums=digests)
     write_json(state_path, state)
 

@@ -249,6 +249,36 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertNotIn("cos", self.events)
         self.assertEqual((self.web / website.DAEMON_DOCS[0]).read_text(), self.original[website.DAEMON_DOCS[0]])
 
+    def test_resume_rechecks_valid_cached_bytes_without_downloading_again(self):
+        self.fail_cos = True
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.fail_cos = False
+        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.events.count("download"), 1)
+
+    def test_corrupt_cached_zip_is_downloaded_again_before_cos_upload(self):
+        self.fail_cos = True
+        with self.assertRaises(ValueError):
+            self.execute()
+        name = f"Ait-{self.plan['version']}-macos-arm64.zip"
+        path = self.root / "artifacts/releases" / self.plan["tag"] / name
+        path.write_bytes(b"corrupt cached archive")
+        self.fail_cos = False
+        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.events.count("download"), 2)
+        self.assertEqual(path.read_bytes(), self.github.payloads[name])
+
+    def test_missing_remote_digest_forces_a_fresh_download_on_resume(self):
+        for asset in self.github.value["assets"]:
+            asset.pop("digest")
+        self.fail_cos = True
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.fail_cos = False
+        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.events.count("download"), 2)
+
     def test_daemon_cos_conflict_stops_before_website_and_later_archives(self):
         def cos(args, plan=None):
             if args.command == "check":
