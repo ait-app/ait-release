@@ -2,7 +2,7 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG 与独立 daemon 归档 → 上传并验证 COS → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都同步这两个仓库；官网与服务端生产部署状态分别报告。
+发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验安装文件与独立 daemon 归档 → 上传并验证 COS 版本目录 → 最后发布并验证 `latest-macos.json` → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都同步这两个仓库；官网与服务端生产部署状态分别报告。
 
 ## 仓库与目录
 
@@ -50,6 +50,6 @@
 
 ## COS 上传约定
 
-上传对象沿用现有命名 `Ait-<version>-<platform>.<ext>`，默认位于桶根目录，URL 由 `config/cos.json` 推导。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --dry-run` 可离线预览。
+正式编排将 DMG、ZIP、生成的 blockmap 与独立 daemon 上传到 `v<version>/`，文件名与 GitHub Release 一致；保留旧版本目录。所有文件公开下载验证成功后，最后更新桶根目录 `latest-macos.json`。清单由真实 `latest-mac.yml` 生成，保留摘要、大小和日期，将更新资源路径改为 `files/v<version>/<filename>`；详见 [macOS 更新清单](docs/macos-updates.md)。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --version-directory --dry-run` 可离线预览。
 
-同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。
+版本目录文件同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。

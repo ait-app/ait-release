@@ -4,21 +4,21 @@
 
 在本仓库根目录执行 `./scripts/cos`。它优先使用本仓库 `.venv`，从任何当前目录调用都能找到固定配置与凭据。
 
-目标由 [config/cos.json](../config/cos.json) 管理，初始值沿用 ait-web 当前国内下载入口：
+目标由 [config/cos.json](../config/cos.json) 管理，固定目标为：
 
 - 存储桶：`ait-release-1251719274`。
 - 地域：`ap-shanghai`（上海）。
-- 对象前缀：空，即桶根目录。
-- 示例 URL：`https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/Ait-<version>-macos-arm64.dmg`。
+- 对象前缀：空；正式编排额外使用 `v<version>/` 目录。
+- 示例 URL：`https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/v<version>/Ait-<version>-macos-arm64.dmg`。
 
-该入口上传带版本号的 `Ait-<version>-…` 安装包及伴随文件。`latest*.yml`、无版本的 `SHA256SUMS` 等自动更新元数据不通过此入口上传，以免把 GitHub 自动更新通道意外迁移到 COS。
+`upload --version-directory` 上传带版本号的安装文件及伴随文件。`publish-macos` 是唯一可覆盖根目录 `latest-macos.json` 的入口：先复核版本目录文件，再从本次 builder 清单生成真实元数据并公开验证。完整顺序、服务端路由与首次上线配置见 [macOS 更新清单](macos-updates.md)。GitHub 的 `latest-mac.yml` 与 `SHA256SUMS` 保留在 Release，供生成和校验使用。
 
 ## 第一次准备腾讯云凭据
 
 以下步骤由有权限管理该桶的腾讯云账号在浏览器完成。
 
 1. 打开 [CAM 用户列表](https://console.cloud.tencent.com/cam)，进入「用户 → 用户列表 → 新建用户 → 自定义创建」。建立名为 `ait-release-uploader` 的子用户，启用编程访问；此工具只需要 API 访问。
-2. 进入「策略 → 新建自定义策略 → 按策略语法创建」，选择空白模板，把本仓库 [config/cos-upload-policy.json](../config/cos-upload-policy.json) 的完整内容粘贴进去，命名为 `ait-release-cos-upload`。创建后关联到刚建的子用户。策略仅授予本桶的配置/分块列表读取，以及 `Ait-*` 对象的读取元信息和上传/续传操作。
+2. 进入「策略 → 新建自定义策略 → 按策略语法创建」，选择空白模板，把本仓库 [config/cos-upload-policy.json](../config/cos-upload-policy.json) 的完整内容粘贴进去，命名为 `ait-release-cos-upload`。创建后关联到刚建的子用户。策略仅授予本桶配置/分块读取、`Ait-*` 和 `v*/Ait-*` 的上传/续传及公有读 ACL 设置，以及根目录 `latest-macos.json` 的读写。使用旧策略时需更新同一份策略后重试；工具不会修改 CAM 权限。
 3. 打开该子用户详情的「API 密钥」页签，点击「新建密钥」，保存生成的 `SecretId` 与 `SecretKey`。SecretKey 只在创建时展示，建议同时存入你的密码管理器。
 4. 回到本机终端，执行下节的 `configure` 命令并粘贴密钥。永久密钥的 `COS_TOKEN` 直接回车。输入不会回显，也不进入 shell 命令历史。
 
@@ -56,27 +56,27 @@ gh release download v0.2.0 --repo ait-app/ait \
 
 ```sh
 ./scripts/cos upload artifacts/v0.2.0/Ait-0.2.0-macos-arm64.dmg \
-  --version 0.2.0 --dry-run
+  --version 0.2.0 --version-directory --dry-run
 ```
 
 核对预览中的 SHA-256 与下载的 `SHA256SUMS` 中该文件的值，再上传；也可加 `--sha256 <SHA256SUMS中的值>` 让工具在上传前强制比对：
 
 ```sh
 ./scripts/cos upload artifacts/v0.2.0/Ait-0.2.0-macos-arm64.dmg \
-  --version 0.2.0
+  --version 0.2.0 --version-directory
 ```
 
-独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 [发布编排](ait-release.md) 自动依次上传 DMG 与两个归档，无需手动执行。
+独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 [发布编排](ait-release.md) 自动依次上传 DMG、ZIP、两份 blockmap 与两个归档，全部验证后最后发布 JSON 清单，无需手动执行。
 
 成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。将这些信息记入本次发布报告，并按 [AGENTS.md](../AGENTS.md) 更新对应下载链接。
 
 ## 校验、重试与权限
 
-- 使用腾讯云官方 Python SDK，HTTPS、请求重试和 16 MiB 分块并发上传；每块启用 MD5 传输校验。上传后核对对象大小、SHA-256 元数据，并检查匿名 HEAD 请求是否可访问该下载 URL。这些检查不等同于重新下载整包计算 SHA-256。
+- 使用腾讯云官方 Python SDK，HTTPS、请求重试和 16 MiB 分块并发上传；每块启用 MD5 传输校验。上传后核对对象大小、SHA-256 元数据，并检查匿名 HEAD，以及单段 Range GET 返回的状态、Content-Range 和首字节。这些检查不等同于重新下载整包计算 SHA-256。
 - 同名文件已有相同大小及 SHA-256 元数据时跳过上传并检查公开地址。冲突或旧对象缺少元数据时停止，保留已有文件。
-- 简单上传和分块完成请求均带 `x-cos-forbid-overwrite: true`。COS 对启用版本控制的桶不保证此头生效，因此本入口在发现启用/暂停版本控制时停止。工具只读取配置；已有桶设置需要由维护者核查。
+- 版本目录文件的简单上传和分块完成请求均带 `x-cos-forbid-overwrite: true`。COS 对启用版本控制的桶不保证此头生效，因此本入口在发现启用/暂停版本控制时停止。工具只读取配置；已有桶设置需要由维护者核查。
 - 网络失败后用原命令重试。SDK 会尝试复用可续传分块；已经完成的对象会通过重复上传检查。每次只运行一个针对同名对象的上传任务。
-- 工具沿用桶现有下载策略。上传后匿名检查出现 403，表示对象可能已上传，但当前链接无法作为公开下载使用。由桶维护者检查针对下载对象的读取策略，确认公开地址可用后再更新官网。
+- 新对象设置 `public-read`，仅向匿名用户开放读取；已有相同对象复用其现有权限并检查公开下载。上传后匿名检查出现 403，表示对象可能已上传，但当前链接无法作为公开下载使用。由桶维护者检查针对下载对象的读取策略，确认公开地址可用后再更新官网。
 - `403`：核对密钥所属账号与策略绑定、地域、对象路径；`SignatureDoesNotMatch`：核对整组密钥和本机时间；临时凭据过期：刷新整组三项再重试。日志只输出状态码、错误码和请求 ID。
 
 此配置只涉及 COS。GitHub 使用 `gh auth status` 检查现有登录；CNB 在 `config.toml` 配置的 ait-server 工作区使用 `cnb status`，复用用户在该目录准备的登录配置，需要时在该目录的本机终端执行 `cnb login`。

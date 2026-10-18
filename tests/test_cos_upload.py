@@ -58,6 +58,31 @@ class CosUploadTests(unittest.TestCase):
             with self.subTest(version=version, checksum=checksum), self.assertRaises(ValueError):
                 cos.upload_plan(self.file, version, checksum)
 
+    def test_version_directory_keeps_the_filename_and_bucket(self):
+        plan = cos.upload_plan(self.file, "0.2.0", version_directory=True)
+        self.assertEqual(plan["key"], "v0.2.0/" + self.file.name)
+        self.assertTrue(plan["url"].endswith("/v0.2.0/" + self.file.name))
+        self.assertEqual(plan["sha256"], self.plan["sha256"])
+
+    def test_actual_sdk_allows_only_root_manifest_replacement(self):
+        requests = []
+        def respond(request, **kwargs):
+            requests.append(request)
+            response = Response()
+            response.status_code = 200
+            response.headers["ETag"] = '"fake-etag"'
+            response._content = b""
+            return response
+        client = cos.immutable_client(self.config, {"COS_SECRET_ID": "fake-id", "COS_SECRET_KEY": "fake-key"}, mutable_manifest=True)
+        with patch("requests.sessions.Session.send", side_effect=respond):
+            for key in ("latest-macos.json", "v0.2.0/latest-macos.json", "v0.2.0/" + self.file.name):
+                client.put_object(Bucket=self.config["bucket"], Key=key, Body=b"fixture", EnableMD5=True)
+        self.assertNotIn("x-cos-forbid-overwrite", requests[0].headers)
+        for request in requests[1:]:
+            self.assertIn(request.headers["x-cos-forbid-overwrite"], ("true", b"true"))
+            authorization = request.headers["Authorization"]
+            self.assertIn("x-cos-forbid-overwrite", authorization.decode() if isinstance(authorization, bytes) else authorization)
+
     def test_configure_saves_private_file_without_executing_values(self):
         marker = self.root / "should-not-exist"
         values = {"COS_SECRET_ID": "fake-id", "COS_SECRET_KEY": f"$(touch {marker})", "COS_TOKEN": ""}
@@ -119,6 +144,22 @@ class CosUploadTests(unittest.TestCase):
         with patch.object(cos.urllib.request, "urlopen", side_effect=error), self.assertRaisesRegex(ValueError, "403"):
             cos.check_public_url(self.plan)
         error.close()
+
+    def test_public_download_checks_single_range_and_actual_byte(self):
+        head = Mock()
+        head.status, head.headers = 200, self.headers
+        partial = Mock()
+        partial.status, partial.headers = 206, {"Content-Range": f"bytes 0-0/{self.plan['size']}"}
+        partial.read.return_value = self.file.read_bytes()[:1]
+        for response in (head, partial):
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+        with patch.object(cos.urllib.request, "urlopen", side_effect=[head, partial]) as opening:
+            cos.check_public_url(self.plan)
+        self.assertEqual(opening.call_args.args[0].get_header("Range"), "bytes=0-0")
+        partial.read.return_value = b"wrong"
+        with patch.object(cos.urllib.request, "urlopen", side_effect=[head, partial]), self.assertRaisesRegex(ValueError, "Range"):
+            cos.check_public_url(self.plan)
 
     def test_versioned_bucket_blocks_writes(self):
         args = SimpleNamespace(command="upload", env_file=self.root / ".env.cos")

@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import hashlib
 import io
@@ -51,8 +52,12 @@ class FakeGitHub:
         self.events = events
         self.info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": SHA,
                      "workflowRunUrl": "https://github.com/ait-app/ait/actions/runs/123"}
-        self.payloads = {plan["asset"]: b"verified DMG fixture", "BUILD-INFO.json": json.dumps(self.info).encode()}
-        self.payloads.update({name: f"verified {name}".encode() for name in plan["daemon_assets"]})
+        self.payloads = {name: f"verified {name}".encode() for name in release.mirrored_assets(plan)}
+        self.payloads["BUILD-INFO.json"] = json.dumps(self.info).encode()
+        updater = {"version": plan["version"], "releaseDate": "2026-10-18T00:00:00.000Z", "files": [
+            {"url": name, "sha512": base64.b64encode(hashlib.sha512(body).digest()).decode(), "size": len(body)}
+            for name, body in self.payloads.items() if name.endswith((".zip", ".dmg"))]}
+        self.payloads["latest-mac.yml"] = json.dumps(updater).encode()
         self.payloads["SHA256SUMS"] = "".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n" for name, body in self.payloads.items()).encode()
         self.value = {"tag_name": plan["tag"], "draft": True, "prerelease": False,
                       "html_url": f"https://github.com/ait-app/ait/releases/tag/{plan['tag']}",
@@ -117,6 +122,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.fail_cos = False
         self.fail_build = False
         self.fail_server_build = False
+        self.fail_manifest = False
 
     def git(self, directory, *arguments):
         if arguments == ("remote", "get-url", "origin"):
@@ -175,12 +181,19 @@ class ReleaseFlowTests(unittest.TestCase):
             raise ValueError("injected COS public verification failure")
         return {"status": "uploaded", **plan}
 
+    def manifest(self, directory, version, env_file):
+        self.events.append("manifest")
+        if self.fail_manifest:
+            raise ValueError("injected manifest failure")
+        return {"status": "published-and-verified", "version": version}
+
     def execute(self):
         with patch.object(release, "git", side_effect=self.git), \
              patch.object(release, "command", side_effect=self.command), \
              patch.object(release, "verify_source"), \
              patch.object(release, "prepare_website", side_effect=self.prepare), \
              patch.object(release.cos_upload, "remote_operation", side_effect=self.cos), \
+             patch.object(release.macos_manifest, "publish", side_effect=self.manifest), \
              contextlib.redirect_stdout(io.StringIO()):
             return release.execute(self.args, self.github)
 
@@ -198,8 +211,10 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn('class="button button-dark" href={product.latestRelease}', (self.web / website.PAGE).read_text())
         for name in (website.SITE, *website.DOCS):
             self.assertIn(self.plan["cos_url"], (self.web / name).read_text())
-        self.assertEqual(self.uploads, [self.plan["asset"], *self.plan["daemon_assets"]])
-        self.assertEqual(result["daemon_cos"], {name: {"status": "uploaded", "url": url, "key": name,
+        self.assertEqual(self.uploads, list(release.mirrored_assets(self.plan)))
+        self.assertLess(max(i for i, event in enumerate(self.events) if event == "cos"), self.events.index("manifest"))
+        self.assertLess(self.events.index("manifest"), self.events.index("npm ci"))
+        self.assertEqual(result["daemon_cos"], {name: {"status": "uploaded", "url": url, "key": "v0.2.0/" + name,
                                                        "sha256": result["checksums"][name], "size": len(self.github.payloads[name])}
                                                 for name, url in self.plan["daemon_cos_urls"].items()})
         for name in website.DAEMON_DOCS:
@@ -244,7 +259,8 @@ class ReleaseFlowTests(unittest.TestCase):
             return {"status": "uploaded", **plan}
         with patch.object(self, "cos", side_effect=cos), self.assertRaisesRegex(ValueError, "SHA-256"):
             self.execute()
-        self.assertEqual(self.uploads, [self.plan["asset"], self.plan["daemon_assets"][0]])
+        self.assertEqual(self.uploads, [*self.plan["macos_assets"], self.plan["daemon_assets"][0]])
+        self.assertNotIn("manifest", self.events)
         for name, content in self.original.items():
             self.assertEqual((self.web / name).read_text(), content)
 
@@ -266,8 +282,18 @@ class ReleaseFlowTests(unittest.TestCase):
     def test_plan_lists_daemon_archives_beside_the_dmg_mirror(self):
         self.assertEqual(self.plan["daemon_assets"], ["Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-0.2.0-daemon-macos-arm64.tar.gz"])
         self.assertEqual(self.plan["daemon_cos_urls"]["Ait-0.2.0-daemon-macos-arm64.tar.gz"],
-                         f"{MIRROR}/Ait-0.2.0-daemon-macos-arm64.tar.gz")
+                         f"{MIRROR}/v0.2.0/Ait-0.2.0-daemon-macos-arm64.tar.gz")
         self.assertIn(website.DAEMON_DOCS[0], self.plan["website_files"])
+
+    def test_manifest_failure_preserves_both_download_entries(self):
+        self.fail_manifest = True
+        with self.assertRaisesRegex(ValueError, "manifest failure"):
+            self.execute()
+        for name, content in self.original.items():
+            self.assertEqual((self.web / name).read_text(), content)
+        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
+        self.fail_manifest = False
+        self.assertEqual(self.execute()["phase"], "complete")
 
     def test_corrupt_dmg_never_reaches_cos_or_website(self):
         self.github.corrupt = ".dmg"

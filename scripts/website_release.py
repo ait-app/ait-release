@@ -1,6 +1,7 @@
 """Prepare and apply the versioned macOS and standalone daemon downloads in ait-web."""
 
 import re
+from urllib.parse import urlsplit
 
 import release_files
 from release_files import digest
@@ -47,6 +48,11 @@ def prepare_daemon_docs(content, version, url):
         text = re.sub(rf"\bVERSION={re.escape(old)}\b", f"VERSION={version}", content[name])
         text = text.replace(f"Ait-{old}-daemon-", f"Ait-{version}-daemon-")
         text = re.sub(rf"(?<![0-9A-Za-z.])v{re.escape(old)}(?![0-9A-Za-z.])", f"v{version}", text)
+        mirror = url.rsplit("/", 1)[0]
+        host = urlsplit(url).netloc
+        for asset in daemon_assets(version):
+            text = re.sub(rf"https://{re.escape(host)}/(?:[A-Za-z0-9._-]+/)*{re.escape(asset)}", f"{mirror}/{asset}", text)
+        text = re.sub(rf"https://{re.escape(host)}/(?:v\$\{{VERSION\}}/)?\$\{{ASSET\}}", f"https://{host}/v${{VERSION}}/${{ASSET}}", text)
         if f"VERSION={version}" not in text or not all(link in text for link in daemon_links(version, url)):
             raise ValueError(f"{name} 缺少 VERSION 或 GitHub/COS 下载链接，请先核对。")
         content[name] = text
