@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release Ait, publish its GitHub Release, and confirm the CI mirror refreshed COS latest."""
+"""Release Ait, publish its GitHub Release, and confirm CI refreshed the latest downloads."""
 
 import argparse
 import fcntl
@@ -22,9 +22,10 @@ from workspace_config import load_workspaces
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "ait-app/ait"
 WORKFLOW = ".github/workflows/release.yml"
-MIRROR_WORKFLOW = "release-mirror.yml"
+MIRROR_WORKFLOW = "release-latest.yml"
 ORIGIN = "git@github.com:ait-app/ait"
-LATEST_DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/latest/download/"
+LATEST_TAG = "latest"
+LATEST_DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/download/{LATEST_TAG}/"
 DAEMON_TARGETS = ("linux-x64", "macos-arm64")
 
 
@@ -60,7 +61,7 @@ def stable_version(version):
 
 
 def latest_assets(version):
-    """Fixed-name copies published by ait's release workflow, mapped to their versioned source."""
+    """Fixed-name copies that ait's release-latest workflow publishes, mapped to their versioned source."""
     return {"Ait-macos-arm64.dmg": f"Ait-{version}-macos-arm64.dmg",
             **{f"Ait-daemon-{target}.tar.gz": f"Ait-{version}-daemon-{target}.tar.gz" for target in DAEMON_TARGETS}}
 
@@ -79,13 +80,13 @@ def release_plan(version):
         "cos_urls": {name: base + name for name in latest.values()},
         "cos_latest_urls": {name: base + name for name in latest},
         "github_latest_urls": {name: LATEST_DOWNLOAD + name for name in latest},
-        "steps": ["release-ait", "verify-release-assets", "publish-github-release", "verify-cos-mirror"],
+        "steps": ["release-ait", "verify-release-assets", "publish-github-release", "verify-latest-downloads"],
         "mirror_workflow": f"https://github.com/{REPOSITORY}/actions/workflows/{MIRROR_WORKFLOW}",
     }
 
 
 def release_assets(plan):
-    return (*plan["assets"], *plan["latest_assets"], "SHA256SUMS", "BUILD-INFO.json")
+    return (*plan["assets"], "SHA256SUMS", "BUILD-INFO.json")
 
 
 def asset_fingerprint(release, names):
@@ -115,14 +116,11 @@ def checksum_for(text, filename):
 def verify_download(directory, plan, fingerprint, source_commit):
     sums = (directory / "SHA256SUMS").read_text()
     digests = {}
-    for name in (*plan["assets"], *plan["latest_assets"], "BUILD-INFO.json"):
+    for name in (*plan["assets"], "BUILD-INFO.json"):
         with (directory / name).open("rb") as stream:
             digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
         if digests[name] != checksum_for(sums, name):
             raise ValueError(f"GitHub 附件 SHA-256 校验失败：{name}")
-    for name, source in plan["latest_assets"].items():
-        if digests[name] != digests[source]:
-            raise ValueError(f"最新版副本与带版本号文件不一致：{name}")
     for name, expected in fingerprint.items():
         if (directory / name).stat().st_size != expected["size"]:
             raise ValueError(f"GitHub 附件大小变化：{name}")
@@ -238,8 +236,11 @@ class GitHub:
             raise ValueError("GitHub Release 尚未公开发布。")
         return published
 
+    def latest_release(self):
+        return self.api(f"releases/tags/{LATEST_TAG}", missing=True)
+
     def mirror_failure(self, published_at):
-        """Return the newest mirror run since publication if it finished without success."""
+        """Return the newest latest-downloads run since publication if it finished without success."""
         created = urllib.parse.quote(f">={published_at}")
         runs = self.api(f"actions/workflows/{MIRROR_WORKFLOW}/runs?created={created}&per_page=20")["workflow_runs"]
         latest = max(runs, key=lambda run: run["id"], default=None)
@@ -266,14 +267,10 @@ def verify_source(directory, commit, tag, output):
     command(["node", "scripts/verify-release-version.mjs", tag], cwd=output, capture=False)
 
 
-def head(url, follow=True):
-    """Anonymous HEAD; returns (status, headers). Redirects are reported, not followed, when follow is False."""
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
-    opener = urllib.request.build_opener(*(() if follow else (NoRedirect,)))
+def head(url):
+    """Anonymous HEAD; returns (status, headers)."""
     try:
-        with opener.open(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
             return response.status, {key.lower(): value for key, value in response.headers.items()}
     except urllib.error.HTTPError as error:
         return error.code, {key.lower(): value for key, value in error.headers.items()}
@@ -294,25 +291,25 @@ def cos_latest_ready(plan, digests):
     return True
 
 
-def verify_github_latest(plan):
-    for name, url in plan["github_latest_urls"].items():
-        status, headers = head(url, follow=False)
-        expected = f"https://github.com/{REPOSITORY}/releases/download/{plan['tag']}/{name}"
-        if status not in (301, 302, 303, 307, 308) or headers.get("location") != expected:
-            raise ValueError(f"GitHub 最新版链接未指向 {plan['tag']}：{url}")
+def github_latest_ready(github, plan, digests):
+    release = github.latest_release()
+    if release is None or f"<!-- ait-latest-version: {plan['version']} -->" not in (release.get("body") or ""):
+        return False
+    assets = {asset["name"]: asset.get("digest") for asset in release.get("assets", [])}
+    return all(assets.get(name) == f"sha256:{digests[source]}" for name, source in plan["latest_assets"].items())
 
 
 def wait_mirror(github, plan, digests, published_at, timeout, interval):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if cos_latest_ready(plan, digests):
+        if cos_latest_ready(plan, digests) and github_latest_ready(github, plan, digests):
             return
         failed = github.mirror_failure(published_at)
         if failed is not None:
-            raise ValueError(f"COS 同步工作流失败：{failed.get('html_url')}。修复后执行 "
+            raise ValueError(f"最新版下载工作流失败：{failed.get('html_url')}。修复后执行 "
                              f"gh workflow run {MIRROR_WORKFLOW} --repo {REPOSITORY} -f tag={plan['tag']}，再恢复本编排。")
         time.sleep(interval)
-    raise ValueError(f"等待 COS 同步超时；查看 {plan['mirror_workflow']}，完成后用同一 run 命令恢复。")
+    raise ValueError(f"等待最新版下载更新超时；查看 {plan['mirror_workflow']}，完成后用同一 run 命令恢复。")
 
 
 def summary(state):
@@ -368,7 +365,7 @@ def execute(args, github=None):
         raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
 
     # Verify the draft's files before publication; publishing is what moves every latest link.
-    print("下载并校验 DMG、独立 daemon 归档、最新版副本、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
+    print("下载并校验 DMG、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         staging = Path(temporary)
         github.download(plan["tag"], names, staging)
@@ -384,9 +381,8 @@ def execute(args, github=None):
     state.update(phase="github-published", release_url=published["html_url"], published_at=published["published_at"])
     write_json(state_path, state)
 
-    print("等待 ait CI 将本次版本同步到 COS 并更新最新版对象。", flush=True)
+    print("等待 ait CI 同步 COS 并更新 GitHub latest Release。", flush=True)
     wait_mirror(github, plan, digests, published["published_at"], args.mirror_wait_seconds, args.poll_seconds)
-    verify_github_latest(plan)
     state.update(phase="complete", cos=plan["cos_urls"], cos_latest=plan["cos_latest_urls"],
                  github_latest=plan["github_latest_urls"])
     write_json(state_path, state)

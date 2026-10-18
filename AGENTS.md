@@ -2,7 +2,7 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本或恢复发布链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG、独立 daemon 归档与最新版副本 → 草稿转为正式版 → 等待 ait CI 同步 COS → 验证 COS 与 GitHub 最新版链接。官网与 ait-server 登录页使用固定的最新版链接，发版时不修改这两个仓库。
+发布 ait 正式桌面版本或恢复发布链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG 与独立 daemon 归档 → 草稿转为正式版 → 等待 ait CI 更新 COS 与 GitHub `latest` Release → 验证两处最新版文件。官网与 ait-server 登录页使用固定的最新版链接，发版时不修改这两个仓库。
 
 ## 仓库与目录
 
@@ -25,7 +25,7 @@
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
-4. 先完成并验证发布产物，再将草稿转为正式版；COS 由 ait 的 `release-mirror.yml` 在转正式时同步，编排验证其结果。
+4. 先完成并验证发布产物，再将草稿转为正式版；COS 与 GitHub `latest` Release 由 ait 的 `release-latest.yml` 在转正式时更新，编排验证其结果。
 5. 交付时列出各组件版本、源 commit、Release/流水线地址、COS 同步工作流地址、DMG 与两个独立 daemon 归档的 SHA-256，以及 COS 与 GitHub 最新版链接的验证结果。
 
 ## 平台访问
@@ -40,10 +40,10 @@
 以下入口使用不带版本号的固定链接，发版时不修改；改动链接结构时一起核对：
 
 - ait-web 的 `src/lib/site.ts`（`product.macDmgMirror`）、`src/pages/[lang]/download.astro`、中英文 `content/docs/*/platforms.md`：COS `Ait-macos-arm64.dmg`。
-- ait-web 的中英文 `content/docs/*/daemon.md`：GitHub `releases/latest/download/Ait-daemon-<平台>.tar.gz`、同名 COS 对象与 `releases/latest/download/SHA256SUMS`。
+- ait-web 的中英文 `content/docs/*/daemon.md`：GitHub `releases/download/latest/Ait-daemon-<平台>.tar.gz`、同名 COS 对象与 `releases/download/latest/SHA256SUMS`。
 - ait-server 的 `web/src/views/LoginView.vue`：COS `Ait-macos-arm64.dmg`。
 
-固定文件名由 ait 的 `scripts/release-assets.mjs`（GitHub 副本）与 `scripts/release-cos/mirror.py`（COS 对象）共同约定，修改时保持一致。
+带版本号的 Release 只放带版本号的文件；固定文件名由 ait 的 `scripts/release-latest/common.py` 统一约定，并由同目录的 `cos.py`（COS 对象）与 `github_latest.py`（GitHub `latest` Release）发布。
 
 ## COS 上传约定
 

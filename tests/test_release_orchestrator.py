@@ -22,7 +22,6 @@ class FakeGitHub:
         self.info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": SHA,
                      "workflowRunUrl": "https://github.com/ait-app/ait/actions/runs/123"}
         self.payloads = {name: f"verified {name}".encode() for name in plan["assets"]}
-        self.payloads.update({name: self.payloads[source] for name, source in plan["latest_assets"].items()})
         self.payloads["BUILD-INFO.json"] = json.dumps(self.info).encode()
         self.payloads["SHA256SUMS"] = "".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n" for name, body in self.payloads.items()).encode()
         self.value = {"tag_name": plan["tag"], "draft": True, "prerelease": False,
@@ -31,6 +30,7 @@ class FakeGitHub:
                                  for index, (name, body) in enumerate(self.payloads.items(), 1)]}
         self.corrupt = None
         self.mirror_run = None
+        self.latest = None
 
     def require_latest(self, version):
         pass
@@ -58,6 +58,9 @@ class FakeGitHub:
     def mirror_failure(self, published_at):
         return self.mirror_run
 
+    def latest_release(self):
+        return self.latest
+
 
 class FakeCos:
     """Public COS objects as seen by anonymous HEAD; the CI mirror fills them in."""
@@ -67,10 +70,7 @@ class FakeCos:
         self.checks = 0
         self.mirror_after = 2
 
-    def head(self, url, follow=True):
-        if not follow:
-            name = url.rsplit("/", 1)[1]
-            return 302, {"location": f"https://github.com/ait-app/ait/releases/download/{self.plan['tag']}/{name}"}
+    def head(self, url):
         self.checks += 1
         if self.checks >= self.mirror_after and self.mirror_after:
             self.mirror()
@@ -82,6 +82,13 @@ class FakeCos:
             self.objects[self.plan["cos_urls"][name]] = {"x-cos-meta-sha256": sha, "x-cos-meta-release-version": self.plan["version"]}
         for name, source in self.plan["latest_assets"].items():
             self.objects[self.plan["cos_latest_urls"][name]] = self.objects[self.plan["cos_urls"][source]]
+        self.github.latest = latest_release(self.plan, self.github, self.plan["version"])
+
+
+def latest_release(plan, github, version):
+    return {"body": f"copies\n<!-- ait-latest-version: {version} -->\n",
+            "assets": [{"name": name, "digest": "sha256:" + hashlib.sha256(github.payloads[source]).hexdigest()}
+                       for name, source in plan["latest_assets"].items()]}
 
 
 class ReleaseFlowTests(unittest.TestCase):
@@ -139,7 +146,7 @@ class ReleaseFlowTests(unittest.TestCase):
                                                "Ait-0.2.0-daemon-macos-arm64.tar.gz"])
         self.assertEqual(self.plan["cos_latest_urls"]["Ait-macos-arm64.dmg"], f"{MIRROR}/Ait-macos-arm64.dmg")
         self.assertEqual(self.plan["github_latest_urls"]["Ait-daemon-linux-x64.tar.gz"],
-                         "https://github.com/ait-app/ait/releases/latest/download/Ait-daemon-linux-x64.tar.gz")
+                         "https://github.com/ait-app/ait/releases/download/latest/Ait-daemon-linux-x64.tar.gz")
         self.assertNotIn("website_directory", self.plan)
 
     def test_full_flow_verifies_before_publishing_then_waits_for_the_cos_mirror(self):
@@ -151,31 +158,19 @@ class ReleaseFlowTests(unittest.TestCase):
                          hashlib.sha256(self.github.payloads["Ait-0.2.0-macos-arm64.dmg"]).hexdigest())
         self.assertGreaterEqual(self.cos.checks, 2)
 
-    def test_corrupt_assets_or_drifted_latest_copies_are_never_published(self):
-        for corrupt in ("Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-macos-arm64.dmg"):
+    def test_corrupt_assets_are_never_published(self):
+        for corrupt in ("Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-0.2.0-macos-arm64.dmg"):
             with self.subTest(corrupt=corrupt):
                 self.github.corrupt = corrupt
                 with self.assertRaisesRegex(ValueError, "SHA-256"):
                     self.execute()
                 self.assertNotIn("publish", self.events)
-        self.github.corrupt = None
-        sums = self.github.payloads["SHA256SUMS"].decode()
-        dmg = hashlib.sha256(self.github.payloads["Ait-0.2.0-macos-arm64.dmg"]).hexdigest()
-        drifted = hashlib.sha256(b"older build").hexdigest()
-        self.github.payloads["Ait-macos-arm64.dmg"] = b"older build"
-        self.github.payloads["SHA256SUMS"] = sums.replace(f"{dmg}  Ait-macos-arm64.dmg", f"{drifted}  Ait-macos-arm64.dmg").encode()
-        for asset in self.github.value["assets"]:
-            if asset["name"] in ("Ait-macos-arm64.dmg", "SHA256SUMS"):
-                body = self.github.payloads[asset["name"]]
-                asset.update(size=len(body), digest="sha256:" + hashlib.sha256(body).hexdigest())
-        with self.assertRaisesRegex(ValueError, "最新版副本"):
-            self.execute()
-        self.assertNotIn("publish", self.events)
+        self.assertNotIn("Ait-macos-arm64.dmg", release.release_assets(self.plan))
 
     def test_failed_mirror_workflow_stops_and_resume_completes_without_republishing(self):
         self.cos.mirror_after = 0
         self.github.mirror_run = {"status": "completed", "conclusion": "failure", "html_url": "https://github.com/ait-app/ait/actions/runs/9"}
-        with self.assertRaisesRegex(ValueError, "COS 同步工作流失败.*runs/9.*-f tag=v0.2.0"):
+        with self.assertRaisesRegex(ValueError, "最新版下载工作流失败.*runs/9.*release-latest.yml.*-f tag=v0.2.0"):
             self.execute()
         self.assertEqual(self.state()["phase"], "github-published")
         self.github.mirror_run = None
@@ -190,17 +185,19 @@ class ReleaseFlowTests(unittest.TestCase):
             self.cos.objects[self.plan["cos_latest_urls"][name]] = {"x-cos-meta-release-version": "0.1.9", "x-cos-meta-sha256": "0" * 64}
         clock = iter(range(0, 1000, 20))
         with patch.object(release.time, "monotonic", side_effect=lambda: next(clock)), \
-             self.assertRaisesRegex(ValueError, "等待 COS 同步超时"):
+             self.assertRaisesRegex(ValueError, "等待最新版下载更新超时"):
             self.execute()
 
-    def test_github_latest_must_redirect_to_this_release(self):
-        original = self.cos.head
+    def test_latest_release_still_on_previous_version_times_out(self):
+        original = self.cos.mirror
 
-        def head(url, follow=True):
-            if not follow:
-                return 302, {"location": url.replace("latest/download", "download/v0.1.9")}
-            return original(url)
-        with patch.object(self.cos, "head", side_effect=head), self.assertRaisesRegex(ValueError, "未指向 v0.2.0"):
+        def cos_only():
+            original()
+            self.github.latest = latest_release(self.plan, self.github, "0.1.9")
+        clock = iter(range(0, 1000, 20))
+        with patch.object(self.cos, "mirror", side_effect=cos_only), \
+             patch.object(release.time, "monotonic", side_effect=lambda: next(clock)), \
+             self.assertRaisesRegex(ValueError, "等待最新版下载更新超时"):
             self.execute()
 
     def test_replaced_assets_stop_resume(self):

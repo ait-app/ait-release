@@ -11,7 +11,7 @@
 - 对象前缀：空，即桶根目录。
 - 示例 URL：`https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/Ait-<version>-macos-arm64.dmg`。
 
-正式版的 COS 同步由 ait 仓库的 `release-mirror.yml` 在 Release 转为正式版时自动完成：先上传带版本号对象（只写一次），再覆盖不带版本号的最新版对象 `Ait-macos-arm64.dmg`、`Ait-daemon-linux-x64.tar.gz`、`Ait-daemon-macos-arm64.tar.gz`。本仓库的 `./scripts/cos` 只用于手动补传或排查。
+正式版的 COS 同步由 ait 仓库的 `release-latest.yml` 在 Release 转为正式版时自动完成：先上传带版本号对象（只写一次），再覆盖不带版本号的最新版对象 `Ait-macos-arm64.dmg`、`Ait-daemon-linux-x64.tar.gz`、`Ait-daemon-macos-arm64.tar.gz`。本仓库的 `./scripts/cos` 只用于手动补传或排查。
 
 该入口上传带版本号的 `Ait-<version>-…` 安装包及伴随文件。`latest*.yml`、无版本的 `SHA256SUMS` 等自动更新元数据不通过此入口上传，以免把 GitHub 自动更新通道意外迁移到 COS。
 
@@ -26,7 +26,7 @@
 
 ### ait CI 凭据
 
-ait 的 Mirror Release to COS 工作流读取仓库 Secrets `COS_SECRET_ID`、`COS_SECRET_KEY`。建议另建子用户（例如 `ait-release-ci`），关联同一 `ait-release-cos-upload` 策略并为其新建密钥，再在 ait 仓库设置：
+ait 的 Publish Latest Downloads 工作流读取仓库 Secrets `COS_SECRET_ID`、`COS_SECRET_KEY`。建议另建子用户（例如 `ait-release-ci`），关联同一 `ait-release-cos-upload` 策略并为其新建密钥，再在 ait 仓库设置：
 
 ```sh
 gh secret set COS_SECRET_ID --repo ait-app/ait
@@ -81,7 +81,7 @@ gh release download v0.2.0 --repo ait-app/ait \
 
 独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 ait CI 自动上传，无需手动执行。
 
-成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。本入口不覆盖最新版对象；需要重新同步最新版时，手动运行 ait 的 `release-mirror.yml`（见 [发布编排](ait-release.md)）。
+成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。本入口不覆盖最新版对象；需要重新同步最新版时，手动运行 ait 的 `release-latest.yml`（见 [发布编排](ait-release.md)）。
 
 ## 校验、重试与权限
 
