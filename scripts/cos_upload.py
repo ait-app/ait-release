@@ -14,6 +14,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 CREDENTIAL_NAMES = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_TOKEN")
@@ -87,7 +88,7 @@ def configure():
     print("已保存 .env.cos（权限 600，已被 Git 忽略）。运行 ./scripts/cos check 检查连接。")
 
 
-def upload_plan(file, version, expected_sha256=None):
+def upload_plan(file, version, expected_sha256=None, version_directory=False):
     version = version.removeprefix("v")
     if not re.fullmatch(VERSION, version):
         raise ValueError("版本应为 0.2.0 或 0.2.0-beta.1，可带 v 前缀。")
@@ -101,7 +102,7 @@ def upload_plan(file, version, expected_sha256=None):
     if expected_sha256 is not None and digest != expected_sha256.lower():
         raise ValueError("文件 SHA-256 与 --sha256 不一致，已停止上传。")
     config = target()
-    key = config["key_prefix"] + file.name
+    key = config["key_prefix"] + (f"v{version}/" if version_directory else "") + file.name
     return {
         "file": str(file), "version": version,
         "bucket": config["bucket"], "region": config["region"], "key": key,
@@ -123,6 +124,12 @@ def check_public_url(plan):
             if response.status != 200:
                 raise ValueError("COS 对象已存在，但匿名 HEAD 未返回 200；请检查下载权限。")
             require_same_object(dict(response.headers), plan)
+        request = urllib.request.Request(plan["url"], headers={"Range": "bytes=0-0"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            with Path(plan["file"]).open("rb") as local:
+                first_byte = local.read(1)
+            if response.status != 206 or response.headers.get("Content-Range") != f"bytes 0-0/{plan['size']}" or response.read(2) != first_byte:
+                raise ValueError("COS 匿名单段 Range 下载校验失败。")
     except urllib.error.HTTPError as error:
         raise ValueError(f"COS 对象已存在，但公开下载检查失败（HTTP {error.code}）；请检查下载权限后重试。") from None
     except urllib.error.URLError:
@@ -147,6 +154,7 @@ def publish(client, service_error, plan):
             ContentType="application/octet-stream",
             ContentDisposition=f'attachment; filename="{Path(plan["file"]).name}"',
             CacheControl="public, max-age=31536000, immutable",
+            ACL="public-read",
             Metadata={"x-cos-meta-sha256": plan["sha256"], "x-cos-meta-release-version": plan["version"]},
         )
         require_same_object(client.head_object(**params), plan)
@@ -155,7 +163,7 @@ def publish(client, service_error, plan):
     return {"status": status, **plan}
 
 
-def immutable_client(config, values):
+def immutable_client(config, values, mutable_manifest=False):
     try:
         from qcloud_cos import CosConfig, CosS3Client
     except ImportError:
@@ -166,7 +174,8 @@ def immutable_client(config, values):
             params = kwargs.get("params", {})
             # SDK 1.9.44 upload_file drops extra headers at multipart completion.
             # Add this header at the transport hook, before requests signs the request.
-            if (method == "PUT" and "uploadId" not in params) or (method == "POST" and "uploadId" in params):
+            manifest_put = mutable_manifest and method == "PUT" and urlsplit(url).path == "/latest-macos.json"
+            if not manifest_put and ((method == "PUT" and "uploadId" not in params) or (method == "POST" and "uploadId" in params)):
                 kwargs.setdefault("headers", {})["x-cos-forbid-overwrite"] = "true"
             return super().send_request(method, url, **kwargs)
 
@@ -207,17 +216,25 @@ def main():
     commands.add_parser("configure", help="在终端隐藏输入凭据并写入 .env.cos")
     check = commands.add_parser("check", help="只读检查 COS 鉴权与桶配置")
     upload = commands.add_parser("upload", help="上传带版本号的 Ait 安装包")
-    for command in (check, upload):
+    manifest = commands.add_parser("publish-macos", help="复核版本目录文件后，最后发布根目录 macOS 清单")
+    manifest.add_argument("directory", type=Path)
+    manifest.add_argument("--version", required=True)
+    for command in (check, upload, manifest):
         command.add_argument("--env-file", type=Path, default=ROOT / ".env.cos")
     upload.add_argument("file", type=Path)
     upload.add_argument("--version", required=True)
     upload.add_argument("--sha256", help="GitHub Release SHA256SUMS 中的预期值")
     upload.add_argument("--dry-run", action="store_true", help="离线输出目标和 SHA-256，不读取凭据、不联网")
+    upload.add_argument("--version-directory", action="store_true", help="上传到 v<version>/，保留旧版目录")
     args = parser.parse_args()
     if args.command == "configure":
         configure()
         return
-    plan = upload_plan(args.file, args.version, args.sha256) if args.command == "upload" else None
+    if args.command == "publish-macos":
+        import macos_manifest
+        print(json.dumps(macos_manifest.publish(args.directory, args.version.removeprefix("v"), args.env_file), ensure_ascii=False, indent=2))
+        return
+    plan = upload_plan(args.file, args.version, args.sha256, args.version_directory) if args.command == "upload" else None
     result = {"status": "dry-run", **plan} if plan is not None and args.dry_run else remote_operation(args, plan)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

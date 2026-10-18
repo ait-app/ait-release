@@ -5,9 +5,10 @@
 ```mermaid
 flowchart LR
   A[ait 标签与构建] --> B[发布 GitHub Release]
-  B --> C[下载并校验 DMG 与 daemon 归档]
-  C --> D[上传 COS 并验证公开地址]
-  D --> E[更新 ait-web 并验证构建]
+  B --> C[下载并校验 DMG ZIP blockmap 与 daemon 归档]
+  C --> D[上传 COS 版本目录并验证公开地址]
+  D --> M[最后发布并验证 latest-macos.json]
+  M --> E[更新 ait-web 并验证构建]
   E --> F[同步 ait-server 登录页下载入口并验证构建]
 ```
 
@@ -37,7 +38,7 @@ flowchart LR
 ./scripts/release run 0.2.0 --source-commit <完整commit-SHA>
 ```
 
-也可省略 `--source-commit`，由编排解析并锁定来源。`run` 会创建并推送新版本标签、公开发布 GitHub Release、上传 COS，以及修改本地 ait-web 和 ait-server 下载入口文件；它是实际执行命令。
+也可省略 `--source-commit`，由编排解析并锁定来源。`run` 会创建并推送新版本标签、公开发布 GitHub Release、上传 COS，以及修改本地 ait-web 和 ait-server 下载入口文件；它是实际执行命令，包含最后覆盖根目录 macOS JSON 清单。
 
 查询本地执行记录：
 
@@ -51,26 +52,35 @@ flowchart LR
 
 确认三个仓库与远端、源码版本、两个下载入口工作区和 COS 鉴权后，锁定源 commit 并保存状态。服务端入口结构、当前 URL 与版本在创建标签前检查；已有更高版本或无法识别的结构会停止本次编排。若 `v<version>` 不存在，推送该 commit 的标签以触发 `.github/workflows/release.yml`。已有标签必须指向同一个 commit。
 
-等待该发布构建成功。使用 `BUILD-INFO.json` 中的源 commit、标签、版本和工作流地址核对来源，并检查该工作流确实属于 ait 的 release 工作流。Release 必须同时有唯一且非空的 DMG、两个独立 daemon 归档、`SHA256SUMS`、`BUILD-INFO.json`。独立 daemon 归档由包含 ADR-158 的 ait release 工作流生成；更早版本没有这两个附件，不能用本编排补跑。
+等待该发布构建成功。使用 `BUILD-INFO.json` 中的源 commit、标签、版本和工作流地址核对来源，并检查该工作流确实属于 ait 的 release 工作流。Release 必须有唯一且非空的 DMG、ZIP、两份 blockmap、两个独立 daemon 归档、`latest-mac.yml`、`SHA256SUMS` 与 `BUILD-INFO.json`。独立 daemon 归档由包含 ADR-158 的 ait release 工作流生成；更早版本没有这两个附件，不能用本编排补跑。
 
 ait 的现有工作流默认创建 Draft Release。上述检查通过后，编排将其发布为正式版并核验公开状态。已有正式 Release 直接复核使用。GitHub 若已有更高正式版本，则停止更新旧版本。
 
-### 2. 下载 DMG 与独立 daemon
+### 2. 下载并校验安装文件与独立 daemon
 
 从**指定标签**下载以下附件到临时目录，逐项核对成功后才保存到本次产物目录：
 
-- `Ait-<version>-macos-arm64.dmg`。
+- `Ait-<version>-macos-arm64.dmg`、`.zip` 与各自的 `.blockmap`。
+- builder 原始 `latest-mac.yml`。
 - `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz`。
 - `SHA256SUMS`。
 - `BUILD-INFO.json`。
 
-DMG、两个 daemon 归档和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub API digest 也需一致。下载前后复核附件 ID 等信息，避免在附件替换过程中混用不同构建。
+安装文件、更新清单、两个 daemon 归档和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub API digest 也需一致。下载前后复核附件 ID 等信息，避免在附件替换过程中混用不同构建。
 
 ### 3. 上传 COS
 
-复用 `scripts/cos_upload.py` 的固定目标、凭据、分块上传和防覆盖逻辑。按 DMG、Linux daemon、macOS daemon 的顺序逐个上传，每个对象传入 `SHA256SUMS` 中已验证的 SHA-256；同名相同内容可复用，任一冲突即停止，后续对象不再上传。只有全部 COS 对象的元数据与匿名下载地址均验证成功，才开始修改两个仓库的下载入口。
+复用 `scripts/cos_upload.py` 的固定目标、凭据、分块上传和防覆盖逻辑。依次将 DMG、ZIP、ZIP blockmap、DMG blockmap 与两个 daemon 归档上传到 `v<version>/`，传入 Release 的已验证 SHA-256。文件名和内容与 GitHub 一致；旧目录保留。对象设为公有读私有写，校验元数据、匿名 HEAD 与单段 Range GET。冲突即停止，后续文件和 JSON 都不发布。
 
-### 4. 更新 ait-web
+### 4. 最后发布 macOS 清单
+
+全部版本文件公开下载验证成功后，最后更新根目录 `latest-macos.json`。从校验后的 `latest-mac.yml` 读取真实版本、SHA-512、大小和 releaseDate，再次比对文件字节；把 `files[].url` 与兼容 `path` 改成 `files/v<version>/<filename>`。COS 文件实际位于 `v<version>/`，`files/` 只用于服务端路由。
+
+保留 builder 的其他字段以及已有清单的其他通道和自定义字段；已有更高正式版本时停止。只有根目录这一固定 JSON 允许覆盖，安装文件继续禁止覆盖。设置 `Content-Type: application/json`、`Cache-Control: no-cache` 和 `public-read`，上传后核对远端摘要、公开 JSON 内容和头部。清单发布或验证失败时保留可恢复状态，两个下载入口尚不更新。
+
+[macOS 更新清单](macos-updates.md)包含单独恢复命令和四个线上接口检查。服务端接口及客户端 feed 是否已上线分别报告；COS 清单可用不代表服务端已部署。新路径要求 `config/cos.json` 的 `key_prefix` 为空。
+
+### 5. 更新 ait-web
 
 使用刚刚验证成功的 COS URL 和本次版本同步修改：
 
@@ -83,13 +93,13 @@ Linux 桌面仍使用 GitHub Release 的下载入口。官网已指向更高版�
 
 更新后执行 `npm ci`、`npm run check`、`npm run build`、`npm run verify`，并额外核对生成的中英文下载页中主下载按钮的 COS URL、显示版本、两份平台文档，以及两份独立 daemon 文档中的四个下载链接与版本。
 
-### 5. 同步 ait-server 登录页下载入口
+### 6. 同步 ait-server 登录页下载入口
 
 将相同的 COS URL 和本次版本同步到 `web/src/views/LoginView.vue` 的 `login-download` 按钮：`href` 中的 DMG 文件名与 `<small>` 中的显示版本一起更新。服务端原下载版本可能与官网不同，分别核对当前值；已指向更高版本、链接与标签版本不一致、入口缺失或不唯一时停止并保留文件。
 
 在 ait-server 的 `web/` 中执行锁定依赖安装、变更文件 Prettier、类型检查、现有登录页定向测试和生产构建。`plan` 输出具体命令。额外核对构建生成的 `LoginView-*.js` 同时包含本次 COS URL 与显示版本。任何验证失败都保留执行状态，修复后用同一版本 `run` 恢复。
 
-**完成条件：**两个仓库的下载入口与构建产物全部验证通过，编排才记录 `complete`；它表示五步完成并得到**已验证的本地修改**。报告中的 `website` 与 `server_download` 分别记录基线 commit、文件清单和验证结果；服务端生产部署由后续流程管理。
+**完成条件：**两个仓库的下载入口与构建产物全部验证通过，编排才记录 `complete`；它表示六步完成并得到**已验证的本地修改**。报告中的 `website` 与 `server_download` 分别记录基线 commit、文件清单和验证结果；服务端生产部署由后续流程管理。
 
 ### 提交、合入与上线
 
@@ -102,7 +112,9 @@ Linux 桌面仍使用 GitHub Release 的下载入口。官网已指向更高版�
 
 ## 恢复与记录
 
-本次执行记录位于 `artifacts/releases/v<version>/state.json`，可读交付报告为同目录的 `report.json`；DMG 与校验文件也保存在该目录，均已被 Git 忽略。状态记录包含版本、源 commit、工作流地址、Release 地址、附件指纹、各附件 SHA-256（`checksums`）、DMG 与 daemon 的 COS 结果（`cos`、`daemon_cos`）、两个入口的基线 commit 和验证结果。旧记录若缺少服务端入口验证，即使原状态为 `complete`，`status` 也显示 `download-links-pending`；运行同版本 `run` 补齐验证。
+本次执行记录位于 `artifacts/releases/v<version>/state.json`，可读交付报告为同目录的 `report.json`；安装文件、原始更新元数据、生成的 JSON 与校验文件也保存在该目录，均已被 Git 忽略。状态记录包含版本、源 commit、工作流地址、Release 地址、附件指纹、各附件 SHA-256（`checksums`）、DMG 与 daemon 的 COS 结果（`cos`、`macos_cos`、`daemon_cos`）和根清单结果（`macos_manifest`）、两个入口的基线 commit 和验证结果。旧记录若缺少服务端入口验证，即使原状态为 `complete`，`status` 也显示 `download-links-pending`；运行同版本 `run` 补齐验证。
+
+由旧根目录布局产生的记录不会自动迁移；仅当旧记录停在 prepared、没有上传或入口修改时，可备份该记录后从同一已存在的标签重新开始。已有公开文件或下载入口改动时先核对记录与远端内容。
 
 失败后重新执行同一版本的 `run` 命令。每次会复核已有标签、构建、附件和 COS 内容，并重新校验本地文件；已发布 Release 不重复创建，已有相同 COS 对象不覆盖。工作流失败时停止，按其失败日志修复或重跑对应工作流，成功后再恢复。默认等待构建最多三小时，可用 `--wait-seconds` 调整。
 

@@ -10,7 +10,7 @@ cp config.toml.example config.toml
 
 编辑 `config.toml` 的 `[workspaces]` 即可调整三个仓库的位置。模板 [config.toml.example](config.toml.example) 默认使用同级目录；也支持绝对路径、`~/` 和含空格的目录。相对路径以 `config.toml` 所在目录为基准，与命令运行时的当前目录无关。发布编排和 CNB 入口统一读取该文件，缺失或配置错误会给出提示。`config.toml` 已被 Git 忽略，本仓库只维护示例模板。
 
-ait 正式版的完整链路见 [发布编排](docs/ait-release.md)：发布 ait → 下载并校验 DMG 与独立 daemon 归档 → 上传 COS → 更新并验证 ait-web（含独立 daemon 文档）→ 更新并验证 ait-server 登录页下载入口。
+ait 正式版的完整链路见 [发布编排](docs/ait-release.md)：发布 ait → 下载并校验安装文件与独立 daemon 归档 → 上传 COS 版本目录并验证下载 → 最后发布 macOS JSON 清单 → 更新并验证 ait-web（含独立 daemon 文档）→ 更新并验证 ait-server 登录页下载入口。
 
 ```sh
 ./scripts/release plan 0.2.0

@@ -15,6 +15,7 @@ import time
 from types import SimpleNamespace
 
 import cos_upload
+import macos_manifest
 import server_download
 import website_release as website
 from workspace_config import load_workspaces
@@ -57,16 +58,20 @@ def release_plan(version):
     workspaces = load_workspaces(ROOT)
     target = cos_upload.target()
     asset = f"Ait-{version}-macos-arm64.dmg"
-    base = f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/{target['key_prefix']}"
+    if target["key_prefix"]:
+        raise ValueError("macOS 更新路由要求 config/cos.json 的 key_prefix 为空。")
+    base = f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/v{version}/"
     daemons = website.daemon_assets(version)
     return {
         "version": version, "tag": f"v{version}", "repository": REPOSITORY, "asset": asset,
         "daemon_assets": daemons, "daemon_cos_urls": {name: base + name for name in daemons},
+        "macos_assets": macos_manifest.assets(version),
+        "manifest_url": f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/latest-macos.json",
         "config_file": str(ROOT / "config.toml"),
         "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
         "server_directory": str(workspaces["ait-server"]),
         "cos_url": base + asset,
-        "steps": ["release-ait", "download-and-verify-assets", "upload-and-verify-cos",
+        "steps": ["release-ait", "download-and-verify-assets", "upload-and-verify-cos", "publish-and-verify-macos-manifest",
                   "update-and-verify-ait-web", "update-and-verify-ait-server-download"],
         "website_files": list(website.FILES),
         "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
@@ -79,11 +84,11 @@ def release_plan(version):
 
 
 def mirrored_assets(plan):
-    return (plan["asset"], *plan["daemon_assets"])
+    return (*plan["macos_assets"], *plan["daemon_assets"])
 
 
 def release_assets(plan):
-    return (*mirrored_assets(plan), "SHA256SUMS", "BUILD-INFO.json")
+    return (*mirrored_assets(plan), "latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
 
 
 def asset_fingerprint(release, names):
@@ -112,7 +117,7 @@ def checksum_for(text, filename):
 
 def verify_download(directory, plan, fingerprint, source_commit):
     sums = (directory / "SHA256SUMS").read_text()
-    for name in (*mirrored_assets(plan), "BUILD-INFO.json"):
+    for name in (*mirrored_assets(plan), "latest-mac.yml", "BUILD-INFO.json"):
         with (directory / name).open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if actual != checksum_for(sums, name):
@@ -364,16 +369,24 @@ def execute(args, github=None):
 
     # Upload one object at a time so a same-name conflict stops before later assets.
     print("上传 COS 并校验公开下载地址。", flush=True)
-    urls = {plan["asset"]: plan["cos_url"], **plan["daemon_cos_urls"]}
+    base = plan["cos_url"].rsplit("/", 1)[0] + "/"
+    urls = {name: base + name for name in mirrored_assets(plan)}
     mirrors = {}
     for name in mirrored_assets(plan):
-        upload = cos_upload.upload_plan(directory / name, plan["version"], digests[name])
+        upload = cos_upload.upload_plan(directory / name, plan["version"], digests[name], version_directory=True)
         if upload["url"] != urls[name]:
             raise ValueError("COS 目标在运行期间发生变化。")
         mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload)
         mirrors[name] = {key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")}
     state.update(phase="cos-verified", cos=mirrors[plan["asset"]],
+                 macos_cos={name: mirrors[name] for name in plan["macos_assets"]},
                  daemon_cos={name: mirrors[name] for name in plan["daemon_assets"]})
+    write_json(state_path, state)
+
+    print("全部安装文件公开验证通过，最后更新根目录 latest-macos.json。", flush=True)
+    github.require_latest(plan["version"])
+    state["macos_manifest"] = macos_manifest.publish(directory, plan["version"], ROOT / ".env.cos")
+    state["phase"] = "manifest-verified"
     write_json(state_path, state)
 
     github.require_latest(plan["version"])

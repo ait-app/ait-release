@@ -15,6 +15,7 @@
       "effect": "allow",
       "action": [
         "name/cos:HeadObject",
+        "name/cos:PutObjectACL",
         "name/cos:PutObject",
         "name/cos:InitiateMultipartUpload",
         "name/cos:UploadPart",
@@ -23,7 +24,20 @@
         "name/cos:AbortMultipartUpload"
       ],
       "resource": [
-        "qcs::cos:ap-shanghai:uid/1251719274:ait-release-1251719274/Ait-*"
+        "qcs::cos:ap-shanghai:uid/1251719274:ait-release-1251719274/Ait-*",
+        "qcs::cos:ap-shanghai:uid/1251719274:ait-release-1251719274/v*/Ait-*"
+      ]
+    },
+    {
+      "effect": "allow",
+      "action": [
+        "name/cos:GetObject",
+        "name/cos:HeadObject",
+        "name/cos:PutObject",
+        "name/cos:PutObjectACL"
+      ],
+      "resource": [
+        "qcs::cos:ap-shanghai:uid/1251719274:ait-release-1251719274/latest-macos.json"
       ]
     }
   ]

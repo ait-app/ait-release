@@ -1,0 +1,188 @@
+"""Publish the mutable macOS pointer only after all immutable assets are readable."""
+
+import base64
+import copy
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+from pathlib import Path
+import re
+from urllib.request import Request, urlopen
+
+import yaml
+
+import cos_upload as cos
+
+KEY = "latest-macos.json"
+LIMIT = 16 * 1024
+
+
+def assets(version):
+    return [f"Ait-{version}-macos-arm64{suffix}" for suffix in (".dmg", ".zip", ".zip.blockmap", ".dmg.blockmap")]
+
+
+def stable(version):
+    if not isinstance(version, str) or not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
+        raise ValueError("macOS 正式清单需要 X.Y.Z 版本。")
+    return tuple(map(int, version.split(".")))
+
+
+def read_updater(path):
+    class Loader(yaml.SafeLoader):
+        pass
+    # Keep the builder's releaseDate string byte-for-byte rather than a datetime.
+    Loader.yaml_implicit_resolvers = {
+        key: [(tag, pattern) for tag, pattern in values if tag != "tag:yaml.org,2002:timestamp"]
+        for key, values in Loader.yaml_implicit_resolvers.items()
+    }
+    try:
+        value = yaml.load(path.read_text(), Loader=Loader)
+    except yaml.YAMLError:
+        raise ValueError("latest-mac.yml 不是有效的 builder 清单。") from None
+    if not isinstance(value, dict):
+        raise ValueError("latest-mac.yml 必须是对象。")
+    return value
+
+
+def plans(directory, version):
+    stable(version)
+    sums = {}
+    for line in (directory / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
+        if not match or match[2] in sums:
+            raise ValueError("SHA256SUMS 包含无效或重复记录。")
+        sums[match[2]] = match[1].lower()
+    result = {}
+    for name in [*assets(version), "latest-mac.yml"]:
+        if name not in sums:
+            raise ValueError(f"SHA256SUMS 缺少 {name}。")
+        path = directory / name
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != sums[name]:
+                raise ValueError(f"{name} 与 Release 校验和不一致。")
+        if name != "latest-mac.yml":
+            result[name] = cos.upload_plan(path, version, sums[name], version_directory=True)
+    return result
+
+
+def build(directory, version, verified, previous=None):
+    stable(version)
+    previous = copy.deepcopy(previous) if previous is not None else {}
+    if not isinstance(previous, dict):
+        raise ValueError("现有 COS 清单不是 JSON 对象。")
+    if previous and stable(previous.get("version")) > stable(version):
+        raise ValueError("COS 清单已指向更高版本，保留现有清单。")
+    info = read_updater(directory / "latest-mac.yml")
+    if info.get("version") != version or not isinstance(info.get("files"), list) or not info["files"]:
+        raise ValueError("builder 版本或 files 不匹配。")
+    try:
+        date = info["releaseDate"]
+        parsed = datetime.fromisoformat(date.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError()
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise ValueError("builder 缺少有效的 releaseDate。") from None
+    seen = set()
+    for item in info["files"]:
+        name = item.get("url") if isinstance(item, dict) else None
+        if name not in verified or name in seen or not name.endswith((".zip", ".dmg")):
+            raise ValueError("builder 文件未上传、重复或路径无效。")
+        seen.add(name)
+        if type(item.get("size")) is not int or item["size"] != verified[name]["size"]:
+            raise ValueError(f"builder size 不匹配：{name}")
+        with (directory / name).open("rb") as stream:
+            digest = base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
+        if digest != item.get("sha512"):
+            raise ValueError(f"builder sha512 不匹配：{name}")
+        item["url"] = f"files/v{version}/{name}"
+    if f"Ait-{version}-macos-arm64.zip" not in seen:
+        raise ValueError("macOS 自动更新缺少 ZIP。")
+    primary = info.get("path", f"Ait-{version}-macos-arm64.zip")
+    if primary not in seen:
+        raise ValueError("builder path 不在 files 中。")
+    primary_info = next(item for item in info["files"] if item["url"].endswith("/" + primary))
+    if info.get("sha512", primary_info["sha512"]) != primary_info["sha512"]:
+        raise ValueError("builder 顶层 sha512 不匹配。")
+    info.update(path=f"files/v{version}/{primary}", sha512=primary_info["sha512"])
+    channels = previous.setdefault("channels", {})
+    if not isinstance(channels, dict) or not isinstance(channels.get("latest", {}), dict):
+        raise ValueError("原 COS channels 结构无效。")
+    if "version" in channels.get("latest", {}) and stable(channels["latest"]["version"]) > stable(version):
+        raise ValueError("COS latest 通道已指向更高版本，保留现有清单。")
+    channels["latest"] = {**channels.get("latest", {}), **info}
+    dmg = f"Ait-{version}-macos-arm64.dmg"
+    if not isinstance(previous.get("macos", {}), dict):
+        raise ValueError("原 COS macos 结构无效。")
+    previous.update(version=version, macos={
+        **previous.get("macos", {}), "cos_url": verified[dmg]["url"],
+        "github_url": f"https://github.com/ait-app/ait/releases/download/v{version}/{dmg}",
+    })
+    body = (json.dumps(previous, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    if len(body) > LIMIT:
+        raise ValueError("生成的 COS 清单超过服务端 16 KiB 限制。")
+    return body
+
+
+def read_current(client, service_error, bucket):
+    try:
+        response = client.get_object(Bucket=bucket, Key=KEY)
+    except service_error as error:
+        if error.get_status_code() == 404:
+            return None
+        raise
+    stream = response["Body"].get_raw_stream()
+    try:
+        body = stream.read(LIMIT + 1)
+    finally:
+        stream.close()
+    if len(body) > LIMIT:
+        raise ValueError("现有 COS 清单超过 16 KiB。")
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ValueError("现有 COS 清单不是 JSON 对象。")
+    return value
+
+
+def check_public(url, body):
+    with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as response:
+        if response.status != 200 or response.read(LIMIT + 1) != body:
+            raise ValueError("COS 清单公开内容验证失败。")
+        if response.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
+            raise ValueError("COS 清单 Content-Type 不是 application/json。")
+        if "no-cache" not in {value.strip().lower() for value in response.headers.get("Cache-Control", "").split(",")}:
+            raise ValueError("COS 清单缺少 Cache-Control: no-cache。")
+
+
+def publish(directory, version, env_file):
+    config = cos.target()
+    if config["key_prefix"]:
+        raise ValueError("服务端固定 files/v<version>/ 路由要求 COS key_prefix 为空。")
+    verified = plans(directory, version)
+    # Recheck every object immediately before touching the mutable pointer.
+    for plan in verified.values():
+        cos.check_public_url(plan)
+    values = cos.read_credentials(env_file)
+    client = cos.immutable_client(config, values, mutable_manifest=True)
+    from qcloud_cos.cos_exception import CosClientError, CosServiceError
+    from requests.exceptions import RequestException
+    lock_path = cos.ROOT / "artifacts/latest-macos.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with lock_path.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = read_current(client, CosServiceError, config["bucket"])
+            body = build(directory, version, verified, previous)
+            (directory / KEY).write_bytes(body)
+            digest = hashlib.sha256(body).hexdigest()
+            client.put_object(Bucket=config["bucket"], Key=KEY, Body=body, EnableMD5=True,
+                              ACL="public-read", ContentType="application/json", CacheControl="no-cache",
+                              Metadata={"x-cos-meta-sha256": digest, "x-cos-meta-release-version": version})
+            url = f"https://{config['bucket']}.cos.{config['region']}.myqcloud.com/{KEY}"
+            cos.require_same_object(client.head_object(Bucket=config["bucket"], Key=KEY), {"size": len(body), "sha256": digest})
+            check_public(url, body)
+    except CosServiceError as error:
+        raise ValueError(f"COS 清单请求失败：HTTP {error.get_status_code()}，{error.get_error_code()}，request_id={error.get_request_id()}。") from None
+    except (CosClientError, RequestException):
+        raise ValueError("COS 清单请求失败，请检查网络与凭据后重试。") from None
+    return {"status": "published-and-verified", "url": url, "sha256": digest, "size": len(body), "version": version}
