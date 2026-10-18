@@ -2,7 +2,7 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验安装文件与独立 daemon 归档 → 上传并验证 COS 版本目录 → 最后发布并验证 `latest-macos.json` → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都同步这两个仓库；官网与服务端生产部署状态分别报告。
+发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验安装文件与独立 daemon 归档 → 上传并验证 COS 版本目录 → 最后发布并验证 `latest-macos.json` → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都核对这两个仓库的入口；官网与服务端生产部署状态分别报告。
 
 ## 仓库与目录
 
@@ -42,7 +42,7 @@
 - ait-web 的 `src/lib/site.ts`：`product.macDmgMirror.url` 与 `version`。
 - ait-web 的 `src/pages/[lang]/download.astro`：macOS 主下载按钮使用 `product.macDmgMirror.url`。
 - ait-web 的 `content/docs/zh/platforms.md` 与 `content/docs/en/platforms.md`。
-- ait-server 的 `web/src/views/LoginView.vue`：每次桌面 release 必须同步国内 DMG URL 与可见版本，并验证构建后的登录页 bundle。
+- ait-server 的 `web/src/views/LoginView.vue`：动态入口使用 `/v1/downloads/macos` 和 `/v1/downloads/macos/latest`，版本随根 COS JSON 更新；每次验证源码、登录页测试及 bundle 中的两个接口。旧静态入口仍同步 DMG URL 与可见版本。
 
 独立 daemon 归档 `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz` 与 DMG 同批上传 COS。其下载入口为 ait-web 的 `content/docs/zh/daemon.md` 与 `content/docs/en/daemon.md`：表格中的 GitHub 与 COS 链接、`VERSION=` 和 `v<version>` 标签一起同步；该文档的版本独立于 DMG 入口记录。
 

@@ -50,7 +50,7 @@ flowchart LR
 
 ### 1. 发布 ait
 
-确认三个仓库与远端、源码版本、两个下载入口工作区和 COS 鉴权后，锁定源 commit 并保存状态。服务端入口结构、当前 URL 与版本在创建标签前检查；已有更高版本或无法识别的结构会停止本次编排。若 `v<version>` 不存在，推送该 commit 的标签以触发 `.github/workflows/release.yml`。已有标签必须指向同一个 commit。
+确认三个仓库与远端、源码版本、两个下载入口工作区和 COS 鉴权后，锁定源 commit 并保存状态。服务端入口结构在创建标签前检查；动态入口核对下载路由与版本请求，旧静态入口核对 URL 与版本。已有更高静态版本或无法识别的结构会停止本次编排。若 `v<version>` 不存在，推送该 commit 的标签以触发 `.github/workflows/release.yml`。已有标签必须指向同一个 commit。
 
 等待该发布构建成功。使用 `BUILD-INFO.json` 中的源 commit、标签、版本和工作流地址核对来源，并检查该工作流确实属于 ait 的 release 工作流。Release 必须有唯一且非空的 DMG、ZIP、两份 blockmap、两个独立 daemon 归档、`latest-mac.yml`、`SHA256SUMS` 与 `BUILD-INFO.json`。独立 daemon 归档由包含 ADR-158 的 ait release 工作流生成；更早版本没有这两个附件，不能用本编排补跑。
 
@@ -95,15 +95,17 @@ Linux 桌面仍使用 GitHub Release 的下载入口。官网已指向更高版�
 
 ### 6. 同步 ait-server 登录页下载入口
 
-将相同的 COS URL 和本次版本同步到 `web/src/views/LoginView.vue` 的 `login-download` 按钮：`href` 中的 DMG 文件名与 `<small>` 中的显示版本一起更新。服务端原下载版本可能与官网不同，分别核对当前值；已指向更高版本、链接与标签版本不一致、入口缺失或不唯一时停止并保留文件。
+新版 ait-server 的 `login-download` 按钮通过 `apiUrl('/v1/downloads/macos')` 下载，并从公开的 `/v1/downloads/macos/latest` 读取显示版本。发布时保留这一动态入口，核对版本请求、挂载加载和显示绑定；本版版本和 DMG 地址由上一步最后发布的根 COS JSON 提供，无需每版改写 Vue 文件。
 
-在 ait-server 的 `web/` 中执行锁定依赖安装、变更文件 Prettier、类型检查、现有登录页定向测试和生产构建。`plan` 输出具体命令。额外核对构建生成的 `LoginView-*.js` 同时包含本次 COS URL 与显示版本。任何验证失败都保留执行状态，修复后用同一版本 `run` 恢复。
+旧版登录页仍含静态 DMG URL 与 `<small>` 版本时，同时更新二者；更高版本、URL 与标签不一致或入口缺失/不唯一时停止并保留文件。无法识别的动态结构同样停止。
 
-**完成条件：**两个仓库的下载入口与构建产物全部验证通过，编排才记录 `complete`；它表示六步完成并得到**已验证的本地修改**。报告中的 `website` 与 `server_download` 分别记录基线 commit、文件清单和验证结果；服务端生产部署由后续流程管理。
+两种入口都执行锁定依赖安装、变更文件 Prettier、类型检查、现有登录页定向测试和生产构建。额外核对生成的 `LoginView-*.js`：动态入口必须包含下载和版本两个接口，静态入口必须包含本版 COS URL 与显示版本。任何验证失败都保留执行状态，修复后用同一版本 `run` 恢复。
+
+**完成条件：**两个仓库的下载入口与构建产物全部验证通过，编排才记录 `complete`；它表示六步完成并得到**已验证的入口状态**（动态服务端入口可能没有源码改动）。报告中的 `website` 与 `server_download` 分别记录基线 commit、文件清单和验证结果；服务端生产部署由后续流程管理。
 
 ### 提交、合入与上线
 
-两个入口验证后，分别检查 diff，搜索各仓库原 DMG 文件名，确认相关入口已处理，再按仓库流程提交并合入默认分支。
+两个入口验证后，分别检查 diff，搜索各仓库原 DMG 文件名，确认相关入口已处理；有源码改动时按仓库流程提交并合入默认分支。动态服务端入口保持不变时记录已合入的源码 commit，无需创建空提交。
 
 - **ait-web：**推送或合入 `main` 会触发 GitHub Pages 部署。确认部署成功，再验证中英文下载页的主按钮和平台文档的实际线上 URL 与版本。
 - **ait-server：**记录下载入口源码提交与 PR 合入结果。本次若包含服务端上线，按该仓库 `docs/release.md` 发布独立版本的前端镜像，再按 `docs/deployment.md` 部署，最后核对线上登录页的链接和可见版本。
@@ -112,7 +114,7 @@ Linux 桌面仍使用 GitHub Release 的下载入口。官网已指向更高版�
 
 ## 恢复与记录
 
-本次执行记录位于 `artifacts/releases/v<version>/state.json`，可读交付报告为同目录的 `report.json`；安装文件、原始更新元数据、生成的 JSON 与校验文件也保存在该目录，均已被 Git 忽略。状态记录包含版本、源 commit、工作流地址、Release 地址、附件指纹、各附件 SHA-256（`checksums`）、DMG 与 daemon 的 COS 结果（`cos`、`macos_cos`、`daemon_cos`）和根清单结果（`macos_manifest`）、两个入口的基线 commit 和验证结果。旧记录若缺少服务端入口验证，即使原状态为 `complete`，`status` 也显示 `download-links-pending`；运行同版本 `run` 补齐验证。
+本次执行记录位于 `artifacts/releases/v<version>/state.json`，可读交付报告为同目录的 `report.json`；安装文件、原始更新元数据、生成的 JSON 与校验文件也保存在该目录，均已被 Git 忽略。状态记录包含版本、源 commit、工作流地址、Release 地址、附件指纹、各附件 SHA-256（`checksums`）、DMG 与 daemon 的 COS 结果（`cos`、`macos_cos`、`daemon_cos`）和根清单结果（`macos_manifest`）、两个入口的基线 commit、验证结果和服务端模式（`manifest-api` 或 `static-cos`）。旧记录若缺少服务端入口验证，即使原状态为 `complete`，`status` 也显示 `download-links-pending`；运行同版本 `run` 补齐验证。
 
 由旧根目录布局产生的记录不会自动迁移；仅当旧记录停在 prepared、没有上传或入口修改时，可备份该记录后从同一已存在的标签重新开始。已有公开文件或下载入口改动时先核对记录与远端内容。
 

@@ -79,7 +79,7 @@ def release_plan(version):
         "server_download_files": list(server_download.FILES),
         "server_download_checks": [" ".join(arguments) for arguments in server_download.CHECKS],
         "server_download_check_directory": str(workspaces["ait-server"] / "web"),
-        "server_download_delivery": "validated local changes; commit and production deployment tracked separately",
+        "server_download_delivery": "validated manifest-backed entry or static changes; production deployment tracked separately",
     }
 
 
@@ -284,6 +284,7 @@ def prepare_website(directory, state, plan):
 
 def prepare_server_download(directory, state, plan):
     prepare_download_workspace(directory, state, plan, "server_download", server_download)
+    state["server_download"]["mode"] = server_download.mode(directory)
 
 
 def summary(state):
@@ -294,6 +295,9 @@ def summary(state):
                       "validated": step.get("validated", False),
                       "delivery": "validated local changes" if step.get("validated") else "pending"}
     value["server_download"]["production_deployment"] = "not-managed-by-orchestrator"
+    value["server_download"]["mode"] = state.get("server_download", {}).get("mode", "static-cos")
+    if value["server_download"].get("validated") and value["server_download"]["mode"] == "manifest-api":
+        value["server_download"]["delivery"] = "validated manifest-backed entry; version supplied by COS JSON"
     if value.get("phase") == "complete" and not all(value[key]["validated"] for key in ("website", "server_download")):
         value["phase"] = "download-links-pending"
     return value
@@ -405,7 +409,7 @@ def execute(args, github=None):
     state["phase"] = "website-validated"
     write_json(state_path, state)
 
-    print("同步 ait-server 登录页下载链接与版本，并验证构建。", flush=True)
+    print("核对 ait-server 登录页下载与版本入口，并验证构建。", flush=True)
     server_download.apply(server, state["server_download"]["files"])
     state["phase"] = "server-download-updated"
     write_json(state_path, state)
