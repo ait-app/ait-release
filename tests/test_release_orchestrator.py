@@ -16,7 +16,17 @@ import server_download
 import website_release as website
 
 SHA = "a" * 40
-OLD_URL = "https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/Ait-0.1.3-macos-arm64.dmg"
+MIRROR = "https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com"
+OLD_URL = f"{MIRROR}/Ait-0.1.3-macos-arm64.dmg"
+
+
+def daemon_doc(version, label):
+    rows = "".join(
+        f"| {target} | [GitHub]({website.RELEASE_DOWNLOAD}/v{version}/Ait-{version}-daemon-{target}.tar.gz)"
+        f" | [COS]({MIRROR}/Ait-{version}-daemon-{target}.tar.gz) |\n"
+        for target in website.DAEMON_TARGETS)
+    return (f"## {label} (v{version})\n\n{rows}\n```sh\nVERSION={version}\n"
+            "curl -fLO \"https://github.com/ait-app/ait/releases/download/v${VERSION}/SHA256SUMS\"\n```\n")
 
 
 def website_fixture(directory):
@@ -26,6 +36,8 @@ def website_fixture(directory):
                       '<article class="download-card"><Icon name="terminal"/><a class="button button-dark" href={product.latestRelease}>Linux</a></article>\n',
         website.DOCS[0]: f"[国内加速下载（DMG，v0.1.3）]({OLD_URL})\n",
         website.DOCS[1]: f"[China download mirror (DMG, v0.1.3)]({OLD_URL})\n",
+        website.DAEMON_DOCS[0]: daemon_doc("0.1.8", "下载"),
+        website.DAEMON_DOCS[1]: daemon_doc("0.1.8", "Download"),
     }
     for name, content in files.items():
         path = directory / name
@@ -40,12 +52,13 @@ class FakeGitHub:
         self.info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": SHA,
                      "workflowRunUrl": "https://github.com/ait-app/ait/actions/runs/123"}
         self.payloads = {plan["asset"]: b"verified DMG fixture", "BUILD-INFO.json": json.dumps(self.info).encode()}
+        self.payloads.update({name: f"verified {name}".encode() for name in plan["daemon_assets"]})
         self.payloads["SHA256SUMS"] = "".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n" for name, body in self.payloads.items()).encode()
         self.value = {"tag_name": plan["tag"], "draft": True, "prerelease": False,
                       "html_url": f"https://github.com/ait-app/ait/releases/tag/{plan['tag']}",
                       "assets": [{"id": index, "name": name, "size": len(body), "digest": "sha256:" + hashlib.sha256(body).hexdigest()}
                                  for index, (name, body) in enumerate(self.payloads.items(), 1)]}
-        self.corrupt = False
+        self.corrupt = None
 
     def require_latest(self, version):
         pass
@@ -65,7 +78,7 @@ class FakeGitHub:
     def download(self, tag, names, directory):
         self.events.append("download")
         for name in names:
-            (directory / name).write_bytes(b"corrupt" if self.corrupt and name.endswith(".dmg") else self.payloads[name])
+            (directory / name).write_bytes(b"corrupt" if self.corrupt and name.endswith(self.corrupt) else self.payloads[name])
 
     def release(self, tag):
         return self.value
@@ -96,6 +109,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.original_login = '<a class="button login-download" href="' + OLD_URL.replace("0.1.3", "0.1.4") + '"><small>v0.1.4 · Apple 芯片</small></a>\n'
         login.write_text(self.original_login)
         self.events = []
+        self.uploads = []
         self.plan = release.release_plan("0.2.0")
         self.github = FakeGitHub(self.plan, self.events)
         self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1)
@@ -135,11 +149,15 @@ class ReleaseFlowTests(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
                 if self.fail_build:
                     raise ValueError("injected website build failure")
+                links = "".join(f'<a href="{link}">v0.2.0</a>' for link in website.daemon_links("0.2.0", self.plan["cos_url"]))
                 for language in ("zh", "en"):
                     for path in (f"dist/{language}/download/index.html", f"dist/{language}/docs/platforms/index.html"):
                         target = self.web / path
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_text(f'<a class="button button-primary" href="{self.plan["cos_url"]}">v0.2.0</a>')
+                    target = self.web / f"dist/{language}/docs/daemon/index.html"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(links)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def prepare(self, directory, state, plan):
@@ -152,6 +170,7 @@ class ReleaseFlowTests(unittest.TestCase):
         if args.command == "check":
             return {"status": "read-access-ok"}
         self.events.append("cos")
+        self.uploads.append(Path(plan["file"]).name)
         if self.fail_cos:
             raise ValueError("injected COS public verification failure")
         return {"status": "uploaded", **plan}
@@ -179,6 +198,16 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn('class="button button-dark" href={product.latestRelease}', (self.web / website.PAGE).read_text())
         for name in (website.SITE, *website.DOCS):
             self.assertIn(self.plan["cos_url"], (self.web / name).read_text())
+        self.assertEqual(self.uploads, [self.plan["asset"], *self.plan["daemon_assets"]])
+        self.assertEqual(result["daemon_cos"], {name: {"status": "uploaded", "url": url, "key": name,
+                                                       "sha256": result["checksums"][name], "size": len(self.github.payloads[name])}
+                                                for name, url in self.plan["daemon_cos_urls"].items()})
+        for name in website.DAEMON_DOCS:
+            text = (self.web / name).read_text()
+            self.assertIn("VERSION=0.2.0\n", text)
+            self.assertNotIn("0.1.8", text)
+            for link in website.daemon_links("0.2.0", self.plan["cos_url"]):
+                self.assertIn(link, text)
         self.assertTrue(result["website"]["validated"])
         self.assertTrue(result["server_download"]["validated"])
         self.assertEqual(result["server_download"]["production_deployment"], "not-managed-by-orchestrator")
@@ -198,8 +227,50 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.events.count("push-tag"), 1)
         self.assertEqual(self.events.count("publish"), 1)
 
+    def test_corrupt_daemon_archive_never_reaches_cos_or_website(self):
+        self.github.corrupt = "daemon-linux-x64.tar.gz"
+        with self.assertRaisesRegex(ValueError, "SHA-256.*daemon-linux-x64"):
+            self.execute()
+        self.assertNotIn("cos", self.events)
+        self.assertEqual((self.web / website.DAEMON_DOCS[0]).read_text(), self.original[website.DAEMON_DOCS[0]])
+
+    def test_daemon_cos_conflict_stops_before_website_and_later_archives(self):
+        def cos(args, plan=None):
+            if args.command == "check":
+                return {"status": "read-access-ok"}
+            self.uploads.append(Path(plan["file"]).name)
+            if "daemon-linux-x64" in plan["file"]:
+                raise ValueError("COS 对象大小或 SHA-256 元数据不一致")
+            return {"status": "uploaded", **plan}
+        with patch.object(self, "cos", side_effect=cos), self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.execute()
+        self.assertEqual(self.uploads, [self.plan["asset"], self.plan["daemon_assets"][0]])
+        for name, content in self.original.items():
+            self.assertEqual((self.web / name).read_text(), content)
+
+    def test_daemon_docs_follow_their_own_version_and_reject_newer_or_mixed(self):
+        changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
+        self.assertIn("(v0.2.0)", changes[website.DAEMON_DOCS[1]]["content"])
+        (self.web / website.DAEMON_DOCS[0]).write_text(daemon_doc("0.3.0", "下载"))
+        (self.web / website.DAEMON_DOCS[1]).write_text(daemon_doc("0.3.0", "Download"))
+        with self.assertRaisesRegex(ValueError, "daemon 文档已指向更新的版本"):
+            website.prepare(self.web, "0.2.0", self.plan["cos_url"])
+        (self.web / website.DAEMON_DOCS[1]).write_text(daemon_doc("0.1.9", "Download"))
+        with self.assertRaisesRegex(ValueError, "版本不唯一"):
+            website.prepare(self.web, "0.2.0", self.plan["cos_url"])
+        (self.web / website.DAEMON_DOCS[1]).write_text("no download table\n")
+        (self.web / website.DAEMON_DOCS[0]).write_text(daemon_doc("0.1.8", "下载").replace(MIRROR, "https://example.invalid"))
+        with self.assertRaisesRegex(ValueError, "GitHub/COS 下载链接"):
+            website.prepare(self.web, "0.2.0", self.plan["cos_url"])
+
+    def test_plan_lists_daemon_archives_beside_the_dmg_mirror(self):
+        self.assertEqual(self.plan["daemon_assets"], ["Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-0.2.0-daemon-macos-arm64.tar.gz"])
+        self.assertEqual(self.plan["daemon_cos_urls"]["Ait-0.2.0-daemon-macos-arm64.tar.gz"],
+                         f"{MIRROR}/Ait-0.2.0-daemon-macos-arm64.tar.gz")
+        self.assertIn(website.DAEMON_DOCS[0], self.plan["website_files"])
+
     def test_corrupt_dmg_never_reaches_cos_or_website(self):
-        self.github.corrupt = True
+        self.github.corrupt = ".dmg"
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             self.execute()
         self.assertNotIn("cos", self.events)
