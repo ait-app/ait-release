@@ -2,7 +2,7 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG 与独立 daemon 归档 → 上传并验证 COS → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都同步这两个仓库；官网与服务端生产部署状态分别报告。
+发布 ait 正式桌面版本或恢复发布链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。顺序为 ait Release → 下载并校验 DMG、独立 daemon 归档与最新版副本 → 草稿转为正式版 → 等待 ait CI 同步 COS → 验证 COS 与 GitHub 最新版链接。官网与 ait-server 登录页使用固定的最新版链接，发版时不修改这两个仓库。
 
 ## 仓库与目录
 
@@ -25,31 +25,28 @@
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
-4. 先完成并验证发布产物，再上传 COS；公开下载检查成功后，使用上传命令输出的 URL 同步 ait-web 与 ait-server 登录页的 URL 和显示版本。跨仓库改动分别检查 diff、验证、提交并合入各自默认分支。
-5. 交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
+4. 先完成并验证发布产物，再将草稿转为正式版；COS 由 ait 的 `release-mirror.yml` 在转正式时同步，编排验证其结果。
+5. 交付时列出各组件版本、源 commit、Release/流水线地址、COS 同步工作流地址、DMG 与两个独立 daemon 归档的 SHA-256，以及 COS 与 GitHub 最新版链接的验证结果。
 
 ## 平台访问
 
 - GitHub：使用现有 `gh` 登录，先运行 `gh auth status`。跨仓库命令显式传 `--repo ait-app/ait` 或 `--repo ait-app/ait-web`，例如 `gh release view <tag> --repo ait-app/ait`。
 - 腾讯 CNB：在配置的 ait-server 工作区使用 `cnb`，复用用户在该目录准备的登录配置。用本仓库 `./scripts/cnb-api` 自动读取工作区并加载可选的 `.env.cnb`；先执行 `./scripts/cnb-api check` 实际验证 Release 读取。登录状态用 `cnb status`，未登录由用户在该目录终端执行 `cnb login`。出现缺少 `repo-release:r` 的 403 时按 [CNB 授权说明](docs/cnb.md) 配置 API 令牌。命令显式传 `--repo ait-app/ait-server`，具体参数先看 `cnb <module> <tool> --help`。
-- 腾讯云 COS：统一使用本仓库 `./scripts/cos`；目标唯一配置是 `config/cos.json`。凭据使用 COS 环境变量或本仓库 `.env.cos`。先 `./scripts/cos check`，再执行上传。
+- 腾讯云 COS：正式版由 ait CI 上传，凭据为 ait 仓库 Secrets `COS_SECRET_ID`、`COS_SECRET_KEY`。手动补传或排查使用本仓库 `./scripts/cos`；目标唯一配置是 `config/cos.json`，凭据使用 COS 环境变量或本仓库 `.env.cos`，先 `./scripts/cos check` 再上传。
 - 凭据通过本机交互命令配置；日志和交付材料只记录配置状态、错误码与请求 ID。`.env.cos`、token 和签名 URL 中的认证参数留在本地。
 
 ## 下载入口
 
-更新国内 macOS DMG 入口时，核对以下位置的版本、文件名与 URL；文件路径相对配置中对应的项目工作区：
+以下入口使用不带版本号的固定链接，发版时不修改；改动链接结构时一起核对：
 
-- ait-web 的 `src/lib/site.ts`：`product.macDmgMirror.url` 与 `version`。
-- ait-web 的 `src/pages/[lang]/download.astro`：macOS 主下载按钮使用 `product.macDmgMirror.url`。
-- ait-web 的 `content/docs/zh/platforms.md` 与 `content/docs/en/platforms.md`。
-- ait-server 的 `web/src/views/LoginView.vue`：每次桌面 release 必须同步国内 DMG URL 与可见版本，并验证构建后的登录页 bundle。
+- ait-web 的 `src/lib/site.ts`（`product.macDmgMirror`）、`src/pages/[lang]/download.astro`、中英文 `content/docs/*/platforms.md`：COS `Ait-macos-arm64.dmg`。
+- ait-web 的中英文 `content/docs/*/daemon.md`：GitHub `releases/latest/download/Ait-daemon-<平台>.tar.gz`、同名 COS 对象与 `releases/latest/download/SHA256SUMS`。
+- ait-server 的 `web/src/views/LoginView.vue`：COS `Ait-macos-arm64.dmg`。
 
-独立 daemon 归档 `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz` 与 DMG 同批上传 COS。其下载入口为 ait-web 的 `content/docs/zh/daemon.md` 与 `content/docs/en/daemon.md`：表格中的 GitHub 与 COS 链接、`VERSION=` 和 `v<version>` 标签一起同步；该文档的版本独立于 DMG 入口记录。
-
-在以上仓库搜索本次旧文件名，确认相关入口都已处理。服务端内的 `web/` 是 ait-server 前端，官网项目使用配置中的 ait-web 工作区。
+固定文件名由 ait 的 `scripts/release-assets.mjs`（GitHub 副本）与 `scripts/release-cos/mirror.py`（COS 对象）共同约定，修改时保持一致。
 
 ## COS 上传约定
 
-上传对象沿用现有命名 `Ait-<version>-<platform>.<ext>`，默认位于桶根目录，URL 由 `config/cos.json` 推导。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --dry-run` 可离线预览。
+带版本号对象沿用命名 `Ait-<version>-<platform>.<ext>`，最新版对象为 `Ait-macos-arm64.dmg`、`Ait-daemon-<平台>.tar.gz`，都位于桶根目录，URL 由 `config/cos.json` 推导。最新版对象只由 ait CI 覆盖。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --dry-run` 可离线预览。
 
 同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。

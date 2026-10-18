@@ -11,6 +11,8 @@
 - 对象前缀：空，即桶根目录。
 - 示例 URL：`https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/Ait-<version>-macos-arm64.dmg`。
 
+正式版的 COS 同步由 ait 仓库的 `release-mirror.yml` 在 Release 转为正式版时自动完成：先上传带版本号对象（只写一次），再覆盖不带版本号的最新版对象 `Ait-macos-arm64.dmg`、`Ait-daemon-linux-x64.tar.gz`、`Ait-daemon-macos-arm64.tar.gz`。本仓库的 `./scripts/cos` 只用于手动补传或排查。
+
 该入口上传带版本号的 `Ait-<version>-…` 安装包及伴随文件。`latest*.yml`、无版本的 `SHA256SUMS` 等自动更新元数据不通过此入口上传，以免把 GitHub 自动更新通道意外迁移到 COS。
 
 ## 第一次准备腾讯云凭据
@@ -21,6 +23,17 @@
 2. 进入「策略 → 新建自定义策略 → 按策略语法创建」，选择空白模板，把本仓库 [config/cos-upload-policy.json](../config/cos-upload-policy.json) 的完整内容粘贴进去，命名为 `ait-release-cos-upload`。创建后关联到刚建的子用户。策略仅授予本桶的配置/分块列表读取，以及 `Ait-*` 对象的读取元信息和上传/续传操作。
 3. 打开该子用户详情的「API 密钥」页签，点击「新建密钥」，保存生成的 `SecretId` 与 `SecretKey`。SecretKey 只在创建时展示，建议同时存入你的密码管理器。
 4. 回到本机终端，执行下节的 `configure` 命令并粘贴密钥。永久密钥的 `COS_TOKEN` 直接回车。输入不会回显，也不进入 shell 命令历史。
+
+### ait CI 凭据
+
+ait 的 Mirror Release to COS 工作流读取仓库 Secrets `COS_SECRET_ID`、`COS_SECRET_KEY`。建议另建子用户（例如 `ait-release-ci`），关联同一 `ait-release-cos-upload` 策略并为其新建密钥，再在 ait 仓库设置：
+
+```sh
+gh secret set COS_SECRET_ID --repo ait-app/ait
+gh secret set COS_SECRET_KEY --repo ait-app/ait
+```
+
+命令会提示粘贴值，不进入 shell 历史。策略中的 `Ait-*` 范围已覆盖最新版对象；`PutObject` 允许覆盖未带防覆盖头的同名对象，无需额外权限。
 
 官方操作说明：[创建子账号并授权](https://cloud.tencent.com/document/product/598/54458)、[子账号 API 密钥管理](https://cloud.tencent.com/document/product/598/37140)、[通过策略语法创建自定义策略](https://cloud.tencent.com/document/product/598/80789)。策略依据 [COS API 授权策略指引](https://cloud.tencent.com/document/practice/436/31923)、[高级上传授权说明](https://cloud.tencent.com/document/product/436/112224) 和 [COS 支持 CAM 的业务接口](https://cloud.tencent.com/document/product/598/69901)。
 
@@ -66,9 +79,9 @@ gh release download v0.2.0 --repo ait-app/ait \
   --version 0.2.0
 ```
 
-独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 [发布编排](ait-release.md) 自动依次上传 DMG 与两个归档，无需手动执行。
+独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 ait CI 自动上传，无需手动执行。
 
-成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。将这些信息记入本次发布报告，并按 [AGENTS.md](../AGENTS.md) 更新对应下载链接。
+成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。本入口不覆盖最新版对象；需要重新同步最新版时，手动运行 ait 的 `release-mirror.yml`（见 [发布编排](ait-release.md)）。
 
 ## 校验、重试与权限
 
@@ -76,7 +89,7 @@ gh release download v0.2.0 --repo ait-app/ait \
 - 同名文件已有相同大小及 SHA-256 元数据时跳过上传并检查公开地址。冲突或旧对象缺少元数据时停止，保留已有文件。
 - 简单上传和分块完成请求均带 `x-cos-forbid-overwrite: true`。COS 对启用版本控制的桶不保证此头生效，因此本入口在发现启用/暂停版本控制时停止。工具只读取配置；已有桶设置需要由维护者核查。
 - 网络失败后用原命令重试。SDK 会尝试复用可续传分块；已经完成的对象会通过重复上传检查。每次只运行一个针对同名对象的上传任务。
-- 工具沿用桶现有下载策略。上传后匿名检查出现 403，表示对象可能已上传，但当前链接无法作为公开下载使用。由桶维护者检查针对下载对象的读取策略，确认公开地址可用后再更新官网。
+- 工具沿用桶现有下载策略。上传后匿名检查出现 403，表示对象可能已上传，但当前链接无法作为公开下载使用。由桶维护者检查针对下载对象的读取策略，确认公开地址可用。
 - `403`：核对密钥所属账号与策略绑定、地域、对象路径；`SignatureDoesNotMatch`：核对整组密钥和本机时间；临时凭据过期：刷新整组三项再重试。日志只输出状态码、错误码和请求 ID。
 
 此配置只涉及 COS。GitHub 使用 `gh auth status` 检查现有登录；CNB 在 `config.toml` 配置的 ait-server 工作区使用 `cnb status`，复用用户在该目录准备的登录配置，需要时在该目录的本机终端执行 `cnb login`。

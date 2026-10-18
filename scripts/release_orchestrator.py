@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release Ait, mirror its DMG and standalone daemons to COS, and update downloads."""
+"""Release Ait, publish its GitHub Release, and confirm the CI mirror refreshed COS latest."""
 
 import argparse
 import fcntl
@@ -12,18 +12,20 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import cos_upload
-import server_download
-import website_release as website
 from workspace_config import load_workspaces
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "ait-app/ait"
 WORKFLOW = ".github/workflows/release.yml"
-REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web",
-         "ait-server": "https://cnb.cool/ait-app/ait-server"}
+MIRROR_WORKFLOW = "release-mirror.yml"
+ORIGIN = "git@github.com:ait-app/ait"
+LATEST_DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/latest/download/"
+DAEMON_TARGETS = ("linux-x64", "macos-arm64")
 
 
 def command(arguments, cwd=None, check=True, capture=True):
@@ -51,44 +53,44 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def stable_version(version):
+    if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
+        raise ValueError("正式版编排的版本格式为 X.Y.Z，可带 v 前缀。")
+    return tuple(map(int, version.split(".")))
+
+
+def latest_assets(version):
+    """Fixed-name copies published by ait's release workflow, mapped to their versioned source."""
+    return {"Ait-macos-arm64.dmg": f"Ait-{version}-macos-arm64.dmg",
+            **{f"Ait-daemon-{target}.tar.gz": f"Ait-{version}-daemon-{target}.tar.gz" for target in DAEMON_TARGETS}}
+
+
 def release_plan(version):
     version = version.removeprefix("v")
-    website.stable_version(version)
+    stable_version(version)
     workspaces = load_workspaces(ROOT)
     target = cos_upload.target()
-    asset = f"Ait-{version}-macos-arm64.dmg"
     base = f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/{target['key_prefix']}"
-    daemons = website.daemon_assets(version)
+    latest = latest_assets(version)
     return {
-        "version": version, "tag": f"v{version}", "repository": REPOSITORY, "asset": asset,
-        "daemon_assets": daemons, "daemon_cos_urls": {name: base + name for name in daemons},
-        "config_file": str(ROOT / "config.toml"),
-        "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
-        "server_directory": str(workspaces["ait-server"]),
-        "cos_url": base + asset,
-        "steps": ["release-ait", "download-and-verify-assets", "upload-and-verify-cos",
-                  "update-and-verify-ait-web", "update-and-verify-ait-server-download"],
-        "website_files": list(website.FILES),
-        "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
-        "website_delivery": "validated local changes",
-        "server_download_files": list(server_download.FILES),
-        "server_download_checks": [" ".join(arguments) for arguments in server_download.CHECKS],
-        "server_download_check_directory": str(workspaces["ait-server"] / "web"),
-        "server_download_delivery": "validated local changes; commit and production deployment tracked separately",
+        "version": version, "tag": f"v{version}", "repository": REPOSITORY,
+        "assets": list(latest.values()), "latest_assets": latest,
+        "config_file": str(ROOT / "config.toml"), "ait_directory": str(workspaces["ait"]),
+        "cos_urls": {name: base + name for name in latest.values()},
+        "cos_latest_urls": {name: base + name for name in latest},
+        "github_latest_urls": {name: LATEST_DOWNLOAD + name for name in latest},
+        "steps": ["release-ait", "verify-release-assets", "publish-github-release", "verify-cos-mirror"],
+        "mirror_workflow": f"https://github.com/{REPOSITORY}/actions/workflows/{MIRROR_WORKFLOW}",
     }
 
 
-def mirrored_assets(plan):
-    return (plan["asset"], *plan["daemon_assets"])
-
-
 def release_assets(plan):
-    return (*mirrored_assets(plan), "SHA256SUMS", "BUILD-INFO.json")
+    return (*plan["assets"], *plan["latest_assets"], "SHA256SUMS", "BUILD-INFO.json")
 
 
 def asset_fingerprint(release, names):
     if release.get("prerelease"):
-        raise ValueError("官网正式版编排不接收 GitHub 预发布版本。")
+        raise ValueError("正式版编排不接收 GitHub 预发布版本。")
     result = {}
     for name in names:
         assets = [asset for asset in release.get("assets", []) if asset["name"] == name]
@@ -112,11 +114,15 @@ def checksum_for(text, filename):
 
 def verify_download(directory, plan, fingerprint, source_commit):
     sums = (directory / "SHA256SUMS").read_text()
-    for name in (*mirrored_assets(plan), "BUILD-INFO.json"):
+    digests = {}
+    for name in (*plan["assets"], *plan["latest_assets"], "BUILD-INFO.json"):
         with (directory / name).open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        if actual != checksum_for(sums, name):
+            digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digests[name] != checksum_for(sums, name):
             raise ValueError(f"GitHub 附件 SHA-256 校验失败：{name}")
+    for name, source in plan["latest_assets"].items():
+        if digests[name] != digests[source]:
+            raise ValueError(f"最新版副本与带版本号文件不一致：{name}")
     for name, expected in fingerprint.items():
         if (directory / name).stat().st_size != expected["size"]:
             raise ValueError(f"GitHub 附件大小变化：{name}")
@@ -127,7 +133,7 @@ def verify_download(directory, plan, fingerprint, source_commit):
                 raise ValueError(f"GitHub API digest 校验失败：{name}")
     info = json.loads((directory / "BUILD-INFO.json").read_text())
     validate_build_info(info, plan, source_commit)
-    return {name: checksum_for(sums, name) for name in mirrored_assets(plan)}
+    return {name: digests[name] for name in plan["assets"]}
 
 
 def validate_build_info(info, plan, source_commit):
@@ -177,8 +183,8 @@ class GitHub:
         latest = self.api("releases/latest", missing=True)
         if latest is not None:
             tag = latest["tag_name"].removeprefix("v")
-            if website.stable_version(tag) > website.stable_version(version):
-                raise ValueError("GitHub 已有更新的正式版，停止将官网指向旧版本。")
+            if stable_version(tag) > stable_version(version):
+                raise ValueError("GitHub 已有更新的正式版，停止发布旧版本。")
 
     def download(self, tag, names, directory):
         arguments = ["gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", str(directory)]
@@ -232,6 +238,15 @@ class GitHub:
             raise ValueError("GitHub Release 尚未公开发布。")
         return published
 
+    def mirror_failure(self, published_at):
+        """Return the newest mirror run since publication if it finished without success."""
+        created = urllib.parse.quote(f">={published_at}")
+        runs = self.api(f"actions/workflows/{MIRROR_WORKFLOW}/runs?created={created}&per_page=20")["workflow_runs"]
+        latest = max(runs, key=lambda run: run["id"], default=None)
+        if latest is not None and latest["status"] == "completed" and latest.get("conclusion") != "success":
+            return latest
+        return None
+
 
 def verify_source(directory, commit, tag, output):
     # Execute Ait's own version verifier against files from the exact source commit.
@@ -251,47 +266,58 @@ def verify_source(directory, commit, tag, output):
     command(["node", "scripts/verify-release-version.mjs", tag], cwd=output, capture=False)
 
 
-def prepare_download_workspace(directory, state, plan, key, updater):
-    previous = state.get(key)
-    changed = git(directory, "status", "--porcelain", "--untracked-files=normal")
-    head = git(directory, "rev-parse", "HEAD")
-    if changed:
-        if previous is None or head != previous["base_commit"]:
-            raise ValueError(f"{updater.WORKSPACE} 存在已有改动，请先处理后再开始编排。")
-        updater.validate_current(directory, previous["files"])
-        status = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=normal"],
-                                cwd=directory, capture_output=True, check=True).stdout
-        entries = [entry.decode() for entry in status.split(b"\0") if entry]
-        if any(entry[:2] != " M" or entry[3:] not in updater.FILES for entry in entries):
-            raise ValueError(f"{updater.WORKSPACE} 含已暂存或编排之外的改动，已停止后续写入。")
-        return
-    if git(directory, "branch", "--show-current") != updater.BRANCH:
-        raise ValueError(f"请先将 {updater.WORKSPACE} 切换到已同步的 {updater.BRANCH} 分支。")
-    git(directory, "fetch", "origin", updater.BRANCH)
-    if head != git(directory, "rev-parse", f"origin/{updater.BRANCH}"):
-        raise ValueError(f"请先同步 {updater.WORKSPACE} 的 {updater.BRANCH} 分支，再恢复编排。")
-    state[key] = {"base_commit": head, "files": updater.prepare(directory, plan["version"], plan["cos_url"])}
+def head(url, follow=True):
+    """Anonymous HEAD; returns (status, headers). Redirects are reported, not followed, when follow is False."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(*(() if follow else (NoRedirect,)))
+    try:
+        with opener.open(urllib.request.Request(url, method="HEAD"), timeout=30) as response:
+            return response.status, {key.lower(): value for key, value in response.headers.items()}
+    except urllib.error.HTTPError as error:
+        return error.code, {key.lower(): value for key, value in error.headers.items()}
+    except urllib.error.URLError:
+        return None, {}
 
 
-def prepare_website(directory, state, plan):
-    prepare_download_workspace(directory, state, plan, "website", website)
+def cos_latest_ready(plan, digests):
+    for name, source in plan["latest_assets"].items():
+        status, headers = head(plan["cos_latest_urls"][name])
+        if status != 200 or headers.get("x-cos-meta-release-version") != plan["version"] \
+                or headers.get("x-cos-meta-sha256") != digests[source]:
+            return False
+    for name in plan["assets"]:
+        status, headers = head(plan["cos_urls"][name])
+        if status != 200 or headers.get("x-cos-meta-sha256") != digests[name]:
+            return False
+    return True
 
 
-def prepare_server_download(directory, state, plan):
-    prepare_download_workspace(directory, state, plan, "server_download", server_download)
+def verify_github_latest(plan):
+    for name, url in plan["github_latest_urls"].items():
+        status, headers = head(url, follow=False)
+        expected = f"https://github.com/{REPOSITORY}/releases/download/{plan['tag']}/{name}"
+        if status not in (301, 302, 303, 307, 308) or headers.get("location") != expected:
+            raise ValueError(f"GitHub 最新版链接未指向 {plan['tag']}：{url}")
+
+
+def wait_mirror(github, plan, digests, published_at, timeout, interval):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cos_latest_ready(plan, digests):
+            return
+        failed = github.mirror_failure(published_at)
+        if failed is not None:
+            raise ValueError(f"COS 同步工作流失败：{failed.get('html_url')}。修复后执行 "
+                             f"gh workflow run {MIRROR_WORKFLOW} --repo {REPOSITORY} -f tag={plan['tag']}，再恢复本编排。")
+        time.sleep(interval)
+    raise ValueError(f"等待 COS 同步超时；查看 {plan['mirror_workflow']}，完成后用同一 run 命令恢复。")
 
 
 def summary(state):
-    value = {key: item for key, item in state.items() if key not in ("website", "server_download")}
-    for key in ("website", "server_download"):
-        step = state.get(key, {})
-        value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
-                      "validated": step.get("validated", False),
-                      "delivery": "validated local changes" if step.get("validated") else "pending"}
-    value["server_download"]["production_deployment"] = "not-managed-by-orchestrator"
-    if value.get("phase") == "complete" and not all(value[key]["validated"] for key in ("website", "server_download")):
-        value["phase"] = "download-links-pending"
-    return value
+    # Records from the former orchestrator embedded full download-link patches; omit them.
+    return {key: value for key, value in state.items() if key not in ("website", "server_download")}
 
 
 def execute(args, github=None):
@@ -299,21 +325,17 @@ def execute(args, github=None):
     directory = ROOT / "artifacts/releases" / plan["tag"]
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / "state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
-    if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
-        raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
-    ait, web, server = (Path(plan[key]) for key in ("ait_directory", "website_directory", "server_directory"))
-    for name, repo in (("ait", ait), ("ait-web", web), ("ait-server", server)):
-        if git(repo, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != REPOS[name]:
-            raise ValueError(f"{name} 的工作目录或 origin 与约定不符。")
+    state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending"}
+    if (state["tag"], state["version"]) != (plan["tag"], plan["version"]):
+        raise ValueError("已有编排记录与本次版本不一致。")
+    ait = Path(plan["ait_directory"])
+    if git(ait, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != ORIGIN:
+        raise ValueError("ait 的工作目录或 origin 与约定不符。")
     if git(ait, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("ait 存在未提交改动，请先准备并合入本次发布源码。")
     command(["gh", "auth", "status"])
-    cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
     github = github or GitHub()
     github.require_latest(plan["version"])
-    prepare_website(web, state, plan)
-    prepare_server_download(server, state, plan)
     git(ait, "fetch", "origin", "main")
     refs = git(ait, "ls-remote", "--tags", "origin", f"refs/tags/{plan['tag']}", f"refs/tags/{plan['tag']}^{{}}")
     tags = {line.split()[1]: line.split()[0] for line in refs.splitlines()}
@@ -344,63 +366,29 @@ def execute(args, github=None):
     fingerprint = asset_fingerprint(release, names)
     if state.get("assets") is not None and state["assets"] != fingerprint:
         raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
-    published = github.publish(plan, release)
-    if asset_fingerprint(published, names) != fingerprint:
-        raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
-    state.update(phase="github-published", release_url=published["html_url"], assets=fingerprint)
-    write_json(state_path, state)
 
-    print("下载并校验本次 DMG、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
+    # Verify the draft's files before publication; publishing is what moves every latest link.
+    print("下载并校验 DMG、独立 daemon 归档、最新版副本、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         staging = Path(temporary)
         github.download(plan["tag"], names, staging)
         digests = verify_download(staging, plan, fingerprint, source)
         if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
-            raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
-        for name in names:
-            os.replace(staging / name, directory / name)
-    state.update(phase="download-verified", sha256=digests[plan["asset"]], checksums=digests)
+            raise ValueError("下载期间 GitHub 附件发生变化，已停止发布。")
+    state.update(phase="assets-verified", assets=fingerprint, checksums=digests)
     write_json(state_path, state)
 
-    # Upload one object at a time so a same-name conflict stops before later assets.
-    print("上传 COS 并校验公开下载地址。", flush=True)
-    urls = {plan["asset"]: plan["cos_url"], **plan["daemon_cos_urls"]}
-    mirrors = {}
-    for name in mirrored_assets(plan):
-        upload = cos_upload.upload_plan(directory / name, plan["version"], digests[name])
-        if upload["url"] != urls[name]:
-            raise ValueError("COS 目标在运行期间发生变化。")
-        mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload)
-        mirrors[name] = {key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")}
-    state.update(phase="cos-verified", cos=mirrors[plan["asset"]],
-                 daemon_cos={name: mirrors[name] for name in plan["daemon_assets"]})
+    published = github.publish(plan, release)
+    if asset_fingerprint(published, names) != fingerprint:
+        raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
+    state.update(phase="github-published", release_url=published["html_url"], published_at=published["published_at"])
     write_json(state_path, state)
 
-    github.require_latest(plan["version"])
-    prepare_website(web, state, plan)
-    prepare_server_download(server, state, plan)
-    state["website"]["validated"] = False
-    state["server_download"]["validated"] = False
-    write_json(state_path, state)  # Persist the complete patch before its first file is written.
-    website.apply(web, state["website"]["files"])
-    state["phase"] = "website-updated"
-    write_json(state_path, state)
-    for arguments in (["npm", "ci"], ["npm", "run", "check"], ["npm", "run", "build"], ["npm", "run", "verify"]):
-        command(arguments, cwd=web, capture=False)
-    website.verify_build(web, plan["version"], plan["cos_url"])
-    state["website"]["validated"] = True
-    state["phase"] = "website-validated"
-    write_json(state_path, state)
-
-    print("同步 ait-server 登录页下载链接与版本，并验证构建。", flush=True)
-    server_download.apply(server, state["server_download"]["files"])
-    state["phase"] = "server-download-updated"
-    write_json(state_path, state)
-    for arguments in server_download.CHECKS:
-        command(arguments, cwd=server / "web", capture=False)
-    server_download.verify_build(server, plan["version"], plan["cos_url"])
-    state["server_download"]["validated"] = True
-    state["phase"] = "complete"
+    print("等待 ait CI 将本次版本同步到 COS 并更新最新版对象。", flush=True)
+    wait_mirror(github, plan, digests, published["published_at"], args.mirror_wait_seconds, args.poll_seconds)
+    verify_github_latest(plan)
+    state.update(phase="complete", cos=plan["cos_urls"], cos_latest=plan["cos_latest_urls"],
+                 github_latest=plan["github_latest_urls"])
     write_json(state_path, state)
     write_json(directory / "report.json", summary(state))
     return summary(state)
@@ -415,6 +403,7 @@ def main():
         if name == "run":
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
             child.add_argument("--wait-seconds", type=int, default=10800)
+            child.add_argument("--mirror-wait-seconds", type=int, default=3600)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
     plan = release_plan(args.version)
@@ -424,8 +413,8 @@ def main():
         path = ROOT / "artifacts/releases" / plan["tag"] / "state.json"
         result = summary(json.loads(path.read_text())) if path.exists() else {"phase": "not-started", **plan}
     else:
-        if args.wait_seconds < 1:
-            parser.error("--wait-seconds 必须大于 0")
+        if args.wait_seconds < 1 or args.mirror_wait_seconds < 1:
+            parser.error("--wait-seconds 与 --mirror-wait-seconds 必须大于 0")
         locks = ROOT / "artifacts/releases"
         locks.mkdir(parents=True, exist_ok=True)
         with (locks / ".lock").open("w") as lock:

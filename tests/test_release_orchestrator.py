@@ -3,7 +3,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,38 +11,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_orchestrator as release
-import server_download
-import website_release as website
 
 SHA = "a" * 40
 MIRROR = "https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com"
-OLD_URL = f"{MIRROR}/Ait-0.1.3-macos-arm64.dmg"
-
-
-def daemon_doc(version, label):
-    rows = "".join(
-        f"| {target} | [GitHub]({website.RELEASE_DOWNLOAD}/v{version}/Ait-{version}-daemon-{target}.tar.gz)"
-        f" | [COS]({MIRROR}/Ait-{version}-daemon-{target}.tar.gz) |\n"
-        for target in website.DAEMON_TARGETS)
-    return (f"## {label} (v{version})\n\n{rows}\n```sh\nVERSION={version}\n"
-            "curl -fLO \"https://github.com/ait-app/ait/releases/download/v${VERSION}/SHA256SUMS\"\n```\n")
-
-
-def website_fixture(directory):
-    files = {
-        website.SITE: "export const product = { macDmgMirror: { url: '" + OLD_URL + "', version: '0.1.3', } };\n",
-        website.PAGE: '<article class="download-card"><Icon name="apple"/><a class="button button-primary" href={product.latestRelease}>Mac</a></article>\n'
-                      '<article class="download-card"><Icon name="terminal"/><a class="button button-dark" href={product.latestRelease}>Linux</a></article>\n',
-        website.DOCS[0]: f"[国内加速下载（DMG，v0.1.3）]({OLD_URL})\n",
-        website.DOCS[1]: f"[China download mirror (DMG, v0.1.3)]({OLD_URL})\n",
-        website.DAEMON_DOCS[0]: daemon_doc("0.1.8", "下载"),
-        website.DAEMON_DOCS[1]: daemon_doc("0.1.8", "Download"),
-    }
-    for name, content in files.items():
-        path = directory / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-    return files
 
 
 class FakeGitHub:
@@ -51,14 +21,16 @@ class FakeGitHub:
         self.events = events
         self.info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": SHA,
                      "workflowRunUrl": "https://github.com/ait-app/ait/actions/runs/123"}
-        self.payloads = {plan["asset"]: b"verified DMG fixture", "BUILD-INFO.json": json.dumps(self.info).encode()}
-        self.payloads.update({name: f"verified {name}".encode() for name in plan["daemon_assets"]})
+        self.payloads = {name: f"verified {name}".encode() for name in plan["assets"]}
+        self.payloads.update({name: self.payloads[source] for name, source in plan["latest_assets"].items()})
+        self.payloads["BUILD-INFO.json"] = json.dumps(self.info).encode()
         self.payloads["SHA256SUMS"] = "".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n" for name, body in self.payloads.items()).encode()
         self.value = {"tag_name": plan["tag"], "draft": True, "prerelease": False,
                       "html_url": f"https://github.com/ait-app/ait/releases/tag/{plan['tag']}",
                       "assets": [{"id": index, "name": name, "size": len(body), "digest": "sha256:" + hashlib.sha256(body).hexdigest()}
                                  for index, (name, body) in enumerate(self.payloads.items(), 1)]}
         self.corrupt = None
+        self.mirror_run = None
 
     def require_latest(self, version):
         pass
@@ -78,10 +50,38 @@ class FakeGitHub:
     def download(self, tag, names, directory):
         self.events.append("download")
         for name in names:
-            (directory / name).write_bytes(b"corrupt" if self.corrupt and name.endswith(self.corrupt) else self.payloads[name])
+            (directory / name).write_bytes(b"corrupt" if self.corrupt and name == self.corrupt else self.payloads[name])
 
     def release(self, tag):
         return self.value
+
+    def mirror_failure(self, published_at):
+        return self.mirror_run
+
+
+class FakeCos:
+    """Public COS objects as seen by anonymous HEAD; the CI mirror fills them in."""
+
+    def __init__(self, plan, github):
+        self.plan, self.github, self.objects = plan, github, {}
+        self.checks = 0
+        self.mirror_after = 2
+
+    def head(self, url, follow=True):
+        if not follow:
+            name = url.rsplit("/", 1)[1]
+            return 302, {"location": f"https://github.com/ait-app/ait/releases/download/{self.plan['tag']}/{name}"}
+        self.checks += 1
+        if self.checks >= self.mirror_after and self.mirror_after:
+            self.mirror()
+        return (200, self.objects[url]) if url in self.objects else (404, {})
+
+    def mirror(self):
+        for name in self.plan["assets"]:
+            sha = hashlib.sha256(self.github.payloads[name]).hexdigest()
+            self.objects[self.plan["cos_urls"][name]] = {"x-cos-meta-sha256": sha, "x-cos-meta-release-version": self.plan["version"]}
+        for name, source in self.plan["latest_assets"].items():
+            self.objects[self.plan["cos_latest_urls"][name]] = self.objects[self.plan["cos_urls"][source]]
 
 
 class ReleaseFlowTests(unittest.TestCase):
@@ -92,10 +92,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.root = self.parent / "ait-realease"
         self.root.mkdir()
         self.ait = self.parent / "client source"
-        self.web = self.parent / "website checkout"
-        self.server = self.parent / "server"
         (self.root / "config.toml").write_text(
-            '[workspaces]\nait = "../client source"\nait-server = "../server"\nait-web = "../website checkout"\n'
+            '[workspaces]\nait = "../client source"\nait-server = "../server"\nait-web = "../website"\n'
         )
         (self.root / "config").mkdir()
         (self.root / "config/cos.json").write_text(json.dumps(release.cos_upload.target()))
@@ -103,27 +101,16 @@ class ReleaseFlowTests(unittest.TestCase):
             root_patch = patch.object(target, "ROOT", self.root)
             root_patch.start()
             self.addCleanup(root_patch.stop)
-        self.original = website_fixture(self.web)
-        login = self.server / server_download.LOGIN
-        login.parent.mkdir(parents=True)
-        self.original_login = '<a class="button login-download" href="' + OLD_URL.replace("0.1.3", "0.1.4") + '"><small>v0.1.4 · Apple 芯片</small></a>\n'
-        login.write_text(self.original_login)
         self.events = []
-        self.uploads = []
         self.plan = release.release_plan("0.2.0")
         self.github = FakeGitHub(self.plan, self.events)
-        self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1)
+        self.cos = FakeCos(self.plan, self.github)
+        self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, mirror_wait_seconds=30, poll_seconds=1)
         self.tag_exists = False
-        self.fail_cos = False
-        self.fail_build = False
-        self.fail_server_build = False
 
     def git(self, directory, *arguments):
         if arguments == ("remote", "get-url", "origin"):
-            name = {self.ait: "ait", self.web: "ait-web", self.server: "ait-server"}[directory]
-            return release.REPOS[name] + ".git"
-        if arguments == ("branch", "--show-current"):
-            return "master" if directory == self.server else "main"
+            return release.ORIGIN + ".git"
         if arguments[0] == "status":
             return ""
         if arguments[0] == "ls-remote":
@@ -135,238 +122,114 @@ class ReleaseFlowTests(unittest.TestCase):
             return SHA
         return ""
 
-    def command(self, arguments, **kwargs):
-        if arguments[0] in ("npm", "npx"):
-            is_server = kwargs.get("cwd") == self.server / "web"
-            self.events.append(("server: " if is_server else "") + " ".join(arguments))
-            if arguments == ["npm", "run", "build"]:
-                if is_server:
-                    if self.fail_server_build:
-                        raise ValueError("injected server build failure")
-                    target = self.server / "web/dist/assets/LoginView-fixture.js"
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(f'"{self.plan["cos_url"]}"; "v0.2.0 · Apple 芯片"')
-                    return SimpleNamespace(returncode=0, stdout="", stderr="")
-                if self.fail_build:
-                    raise ValueError("injected website build failure")
-                links = "".join(f'<a href="{link}">v0.2.0</a>' for link in website.daemon_links("0.2.0", self.plan["cos_url"]))
-                for language in ("zh", "en"):
-                    for path in (f"dist/{language}/download/index.html", f"dist/{language}/docs/platforms/index.html"):
-                        target = self.web / path
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_text(f'<a class="button button-primary" href="{self.plan["cos_url"]}">v0.2.0</a>')
-                    target = self.web / f"dist/{language}/docs/daemon/index.html"
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(links)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    def prepare(self, directory, state, plan):
-        if state.get("website"):
-            website.validate_current(directory, state["website"]["files"])
-        else:
-            state["website"] = {"base_commit": SHA, "files": website.prepare(directory, plan["version"], plan["cos_url"])}
-
-    def cos(self, args, plan=None):
-        if args.command == "check":
-            return {"status": "read-access-ok"}
-        self.events.append("cos")
-        self.uploads.append(Path(plan["file"]).name)
-        if self.fail_cos:
-            raise ValueError("injected COS public verification failure")
-        return {"status": "uploaded", **plan}
-
     def execute(self):
         with patch.object(release, "git", side_effect=self.git), \
-             patch.object(release, "command", side_effect=self.command), \
+             patch.object(release, "command", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), \
              patch.object(release, "verify_source"), \
-             patch.object(release, "prepare_website", side_effect=self.prepare), \
-             patch.object(release.cos_upload, "remote_operation", side_effect=self.cos), \
+             patch.object(release, "head", side_effect=self.cos.head), \
+             patch.object(release.time, "sleep"), \
              contextlib.redirect_stdout(io.StringIO()):
             return release.execute(self.args, self.github)
 
-    def test_full_flow_publishes_then_downloads_then_mirrors_then_updates(self):
-        self.assertEqual(self.plan["ait_directory"], str(self.ait))
-        self.assertEqual(self.plan["website_directory"], str(self.web))
-        self.assertEqual(self.plan["server_directory"], str(self.server))
-        self.assertIn("update-and-verify-ait-server-download", self.plan["steps"])
+    def state(self):
+        return json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
+
+    def test_plan_lists_versioned_and_fixed_name_downloads(self):
+        self.assertEqual(self.plan["assets"], ["Ait-0.2.0-macos-arm64.dmg", "Ait-0.2.0-daemon-linux-x64.tar.gz",
+                                               "Ait-0.2.0-daemon-macos-arm64.tar.gz"])
+        self.assertEqual(self.plan["cos_latest_urls"]["Ait-macos-arm64.dmg"], f"{MIRROR}/Ait-macos-arm64.dmg")
+        self.assertEqual(self.plan["github_latest_urls"]["Ait-daemon-linux-x64.tar.gz"],
+                         "https://github.com/ait-app/ait/releases/latest/download/Ait-daemon-linux-x64.tar.gz")
+        self.assertNotIn("website_directory", self.plan)
+
+    def test_full_flow_verifies_before_publishing_then_waits_for_the_cos_mirror(self):
         result = self.execute()
         self.assertEqual(result["phase"], "complete")
-        self.assertLess(self.events.index("publish"), self.events.index("download"))
-        self.assertLess(self.events.index("download"), self.events.index("cos"))
-        self.assertLess(self.events.index("cos"), self.events.index("npm ci"))
-        self.assertIn('href={product.macDmgMirror.url}', (self.web / website.PAGE).read_text())
-        self.assertIn('class="button button-dark" href={product.latestRelease}', (self.web / website.PAGE).read_text())
-        for name in (website.SITE, *website.DOCS):
-            self.assertIn(self.plan["cos_url"], (self.web / name).read_text())
-        self.assertEqual(self.uploads, [self.plan["asset"], *self.plan["daemon_assets"]])
-        self.assertEqual(result["daemon_cos"], {name: {"status": "uploaded", "url": url, "key": name,
-                                                       "sha256": result["checksums"][name], "size": len(self.github.payloads[name])}
-                                                for name, url in self.plan["daemon_cos_urls"].items()})
-        for name in website.DAEMON_DOCS:
-            text = (self.web / name).read_text()
-            self.assertIn("VERSION=0.2.0\n", text)
-            self.assertNotIn("0.1.8", text)
-            for link in website.daemon_links("0.2.0", self.plan["cos_url"]):
-                self.assertIn(link, text)
-        self.assertTrue(result["website"]["validated"])
-        self.assertTrue(result["server_download"]["validated"])
-        self.assertEqual(result["server_download"]["production_deployment"], "not-managed-by-orchestrator")
-        self.assertLess(self.events.index("npm run verify"), self.events.index("server: npm ci"))
-        self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
-        self.assertIn("v0.2.0 ·", (self.server / server_download.LOGIN).read_text())
+        self.assertEqual(self.events, ["push-tag", "download", "publish"])
+        self.assertEqual(result["cos_latest"], self.plan["cos_latest_urls"])
+        self.assertEqual(result["checksums"]["Ait-0.2.0-macos-arm64.dmg"],
+                         hashlib.sha256(self.github.payloads["Ait-0.2.0-macos-arm64.dmg"]).hexdigest())
+        self.assertGreaterEqual(self.cos.checks, 2)
 
-    def test_cos_failure_preserves_website_and_resume_reuses_tag_and_release(self):
-        self.fail_cos = True
-        with self.assertRaises(ValueError):
+    def test_corrupt_assets_or_drifted_latest_copies_are_never_published(self):
+        for corrupt in ("Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-macos-arm64.dmg"):
+            with self.subTest(corrupt=corrupt):
+                self.github.corrupt = corrupt
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    self.execute()
+                self.assertNotIn("publish", self.events)
+        self.github.corrupt = None
+        sums = self.github.payloads["SHA256SUMS"].decode()
+        dmg = hashlib.sha256(self.github.payloads["Ait-0.2.0-macos-arm64.dmg"]).hexdigest()
+        drifted = hashlib.sha256(b"older build").hexdigest()
+        self.github.payloads["Ait-macos-arm64.dmg"] = b"older build"
+        self.github.payloads["SHA256SUMS"] = sums.replace(f"{dmg}  Ait-macos-arm64.dmg", f"{drifted}  Ait-macos-arm64.dmg").encode()
+        for asset in self.github.value["assets"]:
+            if asset["name"] in ("Ait-macos-arm64.dmg", "SHA256SUMS"):
+                body = self.github.payloads[asset["name"]]
+                asset.update(size=len(body), digest="sha256:" + hashlib.sha256(body).hexdigest())
+        with self.assertRaisesRegex(ValueError, "最新版副本"):
             self.execute()
-        for name, content in self.original.items():
-            self.assertEqual((self.web / name).read_text(), content)
-        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
-        self.fail_cos = False
+        self.assertNotIn("publish", self.events)
+
+    def test_failed_mirror_workflow_stops_and_resume_completes_without_republishing(self):
+        self.cos.mirror_after = 0
+        self.github.mirror_run = {"status": "completed", "conclusion": "failure", "html_url": "https://github.com/ait-app/ait/actions/runs/9"}
+        with self.assertRaisesRegex(ValueError, "COS 同步工作流失败.*runs/9.*-f tag=v0.2.0"):
+            self.execute()
+        self.assertEqual(self.state()["phase"], "github-published")
+        self.github.mirror_run = None
+        self.cos.mirror()
         self.assertEqual(self.execute()["phase"], "complete")
         self.assertEqual(self.events.count("push-tag"), 1)
         self.assertEqual(self.events.count("publish"), 1)
 
-    def test_corrupt_daemon_archive_never_reaches_cos_or_website(self):
-        self.github.corrupt = "daemon-linux-x64.tar.gz"
-        with self.assertRaisesRegex(ValueError, "SHA-256.*daemon-linux-x64"):
+    def test_cos_still_holding_the_previous_version_times_out(self):
+        self.cos.mirror_after = 0
+        for name, source in self.plan["latest_assets"].items():
+            self.cos.objects[self.plan["cos_latest_urls"][name]] = {"x-cos-meta-release-version": "0.1.9", "x-cos-meta-sha256": "0" * 64}
+        clock = iter(range(0, 1000, 20))
+        with patch.object(release.time, "monotonic", side_effect=lambda: next(clock)), \
+             self.assertRaisesRegex(ValueError, "等待 COS 同步超时"):
             self.execute()
-        self.assertNotIn("cos", self.events)
-        self.assertEqual((self.web / website.DAEMON_DOCS[0]).read_text(), self.original[website.DAEMON_DOCS[0]])
 
-    def test_daemon_cos_conflict_stops_before_website_and_later_archives(self):
-        def cos(args, plan=None):
-            if args.command == "check":
-                return {"status": "read-access-ok"}
-            self.uploads.append(Path(plan["file"]).name)
-            if "daemon-linux-x64" in plan["file"]:
-                raise ValueError("COS 对象大小或 SHA-256 元数据不一致")
-            return {"status": "uploaded", **plan}
-        with patch.object(self, "cos", side_effect=cos), self.assertRaisesRegex(ValueError, "SHA-256"):
+    def test_github_latest_must_redirect_to_this_release(self):
+        original = self.cos.head
+
+        def head(url, follow=True):
+            if not follow:
+                return 302, {"location": url.replace("latest/download", "download/v0.1.9")}
+            return original(url)
+        with patch.object(self.cos, "head", side_effect=head), self.assertRaisesRegex(ValueError, "未指向 v0.2.0"):
             self.execute()
-        self.assertEqual(self.uploads, [self.plan["asset"], self.plan["daemon_assets"][0]])
-        for name, content in self.original.items():
-            self.assertEqual((self.web / name).read_text(), content)
-
-    def test_daemon_docs_follow_their_own_version_and_reject_newer_or_mixed(self):
-        changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
-        self.assertIn("(v0.2.0)", changes[website.DAEMON_DOCS[1]]["content"])
-        (self.web / website.DAEMON_DOCS[0]).write_text(daemon_doc("0.3.0", "下载"))
-        (self.web / website.DAEMON_DOCS[1]).write_text(daemon_doc("0.3.0", "Download"))
-        with self.assertRaisesRegex(ValueError, "daemon 文档已指向更新的版本"):
-            website.prepare(self.web, "0.2.0", self.plan["cos_url"])
-        (self.web / website.DAEMON_DOCS[1]).write_text(daemon_doc("0.1.9", "Download"))
-        with self.assertRaisesRegex(ValueError, "版本不唯一"):
-            website.prepare(self.web, "0.2.0", self.plan["cos_url"])
-        (self.web / website.DAEMON_DOCS[1]).write_text("no download table\n")
-        (self.web / website.DAEMON_DOCS[0]).write_text(daemon_doc("0.1.8", "下载").replace(MIRROR, "https://example.invalid"))
-        with self.assertRaisesRegex(ValueError, "GitHub/COS 下载链接"):
-            website.prepare(self.web, "0.2.0", self.plan["cos_url"])
-
-    def test_plan_lists_daemon_archives_beside_the_dmg_mirror(self):
-        self.assertEqual(self.plan["daemon_assets"], ["Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-0.2.0-daemon-macos-arm64.tar.gz"])
-        self.assertEqual(self.plan["daemon_cos_urls"]["Ait-0.2.0-daemon-macos-arm64.tar.gz"],
-                         f"{MIRROR}/Ait-0.2.0-daemon-macos-arm64.tar.gz")
-        self.assertIn(website.DAEMON_DOCS[0], self.plan["website_files"])
-
-    def test_corrupt_dmg_never_reaches_cos_or_website(self):
-        self.github.corrupt = ".dmg"
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
-            self.execute()
-        self.assertNotIn("cos", self.events)
-        self.assertEqual((self.web / website.SITE).read_text(), self.original[website.SITE])
-        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
-
-    def test_server_validation_failure_prevents_complete_and_can_resume(self):
-        self.fail_server_build = True
-        with self.assertRaisesRegex(ValueError, "server build failure"):
-            self.execute()
-        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
-        self.assertEqual(state["phase"], "server-download-updated")
-        self.assertTrue(state["website"]["validated"])
-        self.assertFalse(state["server_download"]["validated"])
-        self.fail_server_build = False
-        result = self.execute()
-        self.assertEqual(result["phase"], "complete")
-        self.assertTrue(result["server_download"]["validated"])
-        self.assertEqual(self.events.count("push-tag"), 1)
-        self.assertEqual(self.events.count("publish"), 1)
-
-    def test_newer_server_download_stops_before_tag_or_release(self):
-        login = self.server / server_download.LOGIN
-        login.write_text(self.original_login.replace("0.1.4", "0.3.0"))
-        with self.assertRaisesRegex(ValueError, "ait-server.*更新的版本"):
-            self.execute()
-        self.assertNotIn("push-tag", self.events)
-        self.assertNotIn("publish", self.events)
-        self.assertIn("0.3.0", login.read_text())
-
-    def test_legacy_complete_requires_server_validation_and_can_be_resumed(self):
-        self.execute()
-        path = self.root / "artifacts/releases/v0.2.0/state.json"
-        state = json.loads(path.read_text())
-        del state["server_download"]
-        path.write_text(json.dumps(state))
-        result = release.summary(state)
-        self.assertEqual(result["phase"], "download-links-pending")
-        self.assertFalse(result["server_download"]["validated"])
-        result = self.execute()
-        self.assertEqual(result["phase"], "complete")
-        self.assertTrue(result["server_download"]["validated"])
-        self.assertEqual(self.events.count("push-tag"), 1)
-
-    def test_summary_does_not_disclose_recorded_file_contents(self):
-        self.execute()
-        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
-        result = release.summary(state)
-        self.assertEqual(result["server_download"]["files"], list(server_download.FILES))
-        self.assertNotIn("<small>", json.dumps(result))
 
     def test_replaced_assets_stop_resume(self):
-        self.fail_cos = True
+        self.cos.mirror_after = 0
+        self.github.mirror_run = {"status": "completed", "conclusion": "failure", "html_url": "x"}
         with self.assertRaises(ValueError):
             self.execute()
-        self.events.clear()
         self.github.value["assets"][0]["id"] = 999
         with self.assertRaisesRegex(ValueError, "附件已被替换"):
             self.execute()
-        self.assertNotIn("cos", self.events)
 
-    def test_website_build_failure_is_resumable_without_losing_changes(self):
-        self.fail_build = True
-        with self.assertRaisesRegex(ValueError, "build failure"):
-            self.execute()
-        self.assertIn(self.plan["cos_url"], (self.web / website.SITE).read_text())
-        self.fail_build = False
-        self.assertEqual(self.execute()["phase"], "complete")
-        self.assertEqual(self.events.count("push-tag"), 1)
+    def test_legacy_state_summary_omits_recorded_file_contents(self):
+        state = {"phase": "complete", "website": {"files": {"a": {"content": "<small>"}}}, "server_download": {}}
+        self.assertNotIn("<small>", json.dumps(release.summary(state)))
 
     def test_plan_is_offline_and_does_not_create_state(self):
         with patch.object(sys, "argv", ["release", "plan", "0.2.0"]), \
              patch.object(release, "command", side_effect=AssertionError("external command")), \
+             patch.object(release, "head", side_effect=AssertionError("network")), \
              contextlib.redirect_stdout(io.StringIO()):
             release.main()
         self.assertFalse((self.root / "artifacts").exists())
 
-    def test_unexpected_local_edit_survives_a_partial_website_update(self):
-        changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
-        (self.web / website.SITE).write_text(changes[website.SITE]["content"])
-        (self.web / website.DOCS[0]).write_text("user edit")
-        with self.assertRaises(ValueError):
-            website.apply(self.web, changes)
-        self.assertEqual((self.web / website.DOCS[0]).read_text(), "user edit")
-        self.assertEqual((self.web / website.DOCS[1]).read_text(), self.original[website.DOCS[1]])
-
-    def test_duplicate_checksum_and_wrong_build_source_are_rejected(self):
+    def test_duplicate_checksum_wrong_build_source_and_beta_are_rejected(self):
         line = f"{'0' * 64}  example.dmg\n"
         with self.assertRaises(ValueError):
             release.checksum_for(line + line, "example.dmg")
         with self.assertRaises(ValueError):
             release.validate_build_info({**self.github.info, "sourceCommit": "b" * 40}, self.plan, SHA)
-
-    def test_newer_website_version_and_beta_cannot_be_overwritten(self):
-        with self.assertRaises(ValueError):
-            website.prepare(self.web, "0.1.2", self.plan["cos_url"])
         with self.assertRaises(ValueError):
             release.release_plan("0.2.0-beta.1")
 
@@ -385,28 +248,15 @@ class ReleaseFlowTests(unittest.TestCase):
         with patch.object(github, "api", side_effect=[None, [self.github.value]]):
             self.assertTrue(github.release("v0.2.0")["draft"])
 
-    def test_real_git_website_preflight_accepts_partial_own_patch_and_preserves_other_edits(self):
-        def run(*arguments, cwd=self.web):
-            return subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
-
-        run("init", "-b", "main")
-        run("config", "user.name", "Release Test")
-        run("config", "user.email", "release-test@example.invalid")
-        run("add", ".")
-        run("commit", "-m", "website fixture")
-        origin = self.parent / "origin.git"
-        run("init", "--bare", "-b", "main", str(origin), cwd=self.parent)
-        run("remote", "add", "origin", str(origin))
-        run("push", "origin", "main")
-        state = {}
-        release.prepare_website(self.web, state, self.plan)
-        (self.web / website.SITE).write_text(state["website"]["files"][website.SITE]["content"])
-        release.prepare_website(self.web, state, self.plan)
-        unrelated = self.web / "user-notes.txt"
-        unrelated.write_text("keep this")
-        with self.assertRaisesRegex(ValueError, "编排之外"):
-            release.prepare_website(self.web, state, self.plan)
-        self.assertEqual(unrelated.read_text(), "keep this")
+    def test_mirror_failure_reports_only_the_newest_finished_unsuccessful_run(self):
+        github = release.GitHub()
+        runs = [{"id": 1, "status": "completed", "conclusion": "failure"},
+                {"id": 2, "status": "in_progress", "conclusion": None}]
+        with patch.object(github, "api", return_value={"workflow_runs": runs}) as api:
+            self.assertIsNone(github.mirror_failure("2026-10-18T00:00:00Z"))
+        self.assertIn("created=%3E%3D2026-10-18T00%3A00%3A00Z", api.call_args[0][0])
+        with patch.object(github, "api", return_value={"workflow_runs": runs[:1]}):
+            self.assertEqual(github.mirror_failure("2026-10-18T00:00:00Z")["id"], 1)
 
 
 if __name__ == "__main__":
