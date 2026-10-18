@@ -1,0 +1,6 @@
+# 复制为本发布工作区根目录下的 config.toml，然后按本机目录修改。
+# 相对路径以 config.toml 所在目录为基准，也支持绝对路径和 ~/。
+[workspaces]
+ait = "../ait"
+ait-server = "../ait-server"
+ait-web = "../ait-web"

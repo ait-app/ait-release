@@ -1,0 +1,9 @@
+.venv/
+/config.toml
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.cos.example
+artifacts/
+.DS_Store
