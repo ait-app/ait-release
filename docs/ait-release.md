@@ -12,6 +12,8 @@ flowchart LR
   E --> F[同步 ait-server 登录页下载入口并验证构建]
 ```
 
+发布范围以 [AGENTS.md 的范围规则](../AGENTS.md#开始一次-release) 为准；移动端仅在本次有明确要求时另行发布。
+
 此编排对应 ait 的正式桌面版本、官网和服务端登录页的 macOS Apple Silicon 下载入口，以及官网独立 daemon 文档中的 Linux x86_64、macOS Apple Silicon 下载链接。两个仓库的 URL 与可见版本每次一起同步。ait-server 镜像版本与生产部署按自己的流程发布，执行记录分别说明源码验证和部署状态。
 
 ## 准备发布源码
