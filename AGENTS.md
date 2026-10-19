@@ -19,6 +19,8 @@
 
 ## 开始一次 release
 
+默认发布范围为 ait 桌面、COS、ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
+
 1. 明确本次组件、版本和发布范围。ait 与 ait-server 版本独立；以实际远端、标签和发布记录确定版本。
 2. 对涉及的每个仓库检查 `git status --short --branch` 和 `git remote -v`，核对上表目录与远端。保留已有未提交改动，获取远端状态后确定源 commit。默认分支从远端确认；当前 ait、ait-web 为 `main`，ait-server 为 `master`。
 3. 读取组件自己的发布入口，以该仓库当前流程和验证要求执行：
