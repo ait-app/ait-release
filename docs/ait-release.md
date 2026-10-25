@@ -48,6 +48,14 @@ flowchart LR
 ./scripts/release status 0.2.0
 ```
 
+已有正式版曾按用户要求同版本重建、原标签保留时，可恢复该批产物的后续链路：
+
+```sh
+./scripts/release run 0.2.0 --source-commit <重建的完整commit-SHA> --resume-rebuild
+```
+
+此选项要求已有状态明确记录 `rebuild: true`、`tag_commit` 与 `original_source_commit`，两项原提交均必须等于当前远端标签；还需显式指定已合入 main 的重建源码。只接受已公开的 Release，且 BUILD-INFO 对应的手动 release 工作流必须成功、源码一致，附件继续逐项校验；不移动标签，也不触发重建。未传该选项时，标签与源码不一致仍然停止。同版本已安装用户需重新下载安装，不能依靠更高版本更新提示。
+
 ## 步骤与完成条件
 
 ### 1. 发布 ait

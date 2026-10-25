@@ -64,12 +64,14 @@ class FakeGitHub:
                       "assets": [{"id": index, "name": name, "size": len(body), "digest": "sha256:" + hashlib.sha256(body).hexdigest()}
                                  for index, (name, body) in enumerate(self.payloads.items(), 1)]}
         self.corrupt = None
+        self.event = "push"
 
     def require_latest(self, version):
         pass
 
     def wait_ready(self, plan, source, directory, timeout, interval, progress):
-        run = {"id": 123, "status": "completed", "conclusion": "success", "html_url": self.info["workflowRunUrl"]}
+        run = {"id": 123, "status": "completed", "conclusion": "success", "html_url": self.info["workflowRunUrl"],
+               "event": self.event}
         progress(run)
         return self.value, run
 
@@ -119,6 +121,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.github = FakeGitHub(self.plan, self.events)
         self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1)
         self.tag_exists = False
+        self.tag_commit = SHA
         self.fail_cos = False
         self.fail_build = False
         self.fail_server_build = False
@@ -133,7 +136,7 @@ class ReleaseFlowTests(unittest.TestCase):
         if arguments[0] == "status":
             return ""
         if arguments[0] == "ls-remote":
-            return f"{SHA}\trefs/tags/v0.2.0" if self.tag_exists else ""
+            return f"{self.tag_commit}\trefs/tags/v0.2.0" if self.tag_exists else ""
         if arguments[0] == "push":
             self.tag_exists = True
             self.events.append("push-tag")
@@ -229,6 +232,81 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertLess(self.events.index("npm run verify"), self.events.index("server: npm ci"))
         self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
         self.assertIn("v0.2.0 ·", (self.server / server_download.LOGIN).read_text())
+
+    def prepare_rebuild(self):
+        self.tag_exists = True
+        self.tag_commit = "b" * 40
+        self.args.resume_rebuild = True
+        self.github.event = "workflow_dispatch"
+        self.github.value.update(draft=False, published_at="2026-10-18T00:00:00Z")
+        directory = self.root / "artifacts/releases" / self.plan["tag"]
+        directory.mkdir(parents=True)
+        state = {"tag": self.plan["tag"], "version": self.plan["version"], "cos_url": self.plan["cos_url"],
+                 "phase": "github-published", "source_commit": SHA, "rebuild": True,
+                 "tag_commit": self.tag_commit, "original_source_commit": self.tag_commit}
+        release.write_json(directory / "state.json", state)
+        return directory / "state.json"
+
+    def test_published_rebuild_resumes_without_retagging_or_republishing(self):
+        self.prepare_rebuild()
+        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertNotIn("push-tag", self.events)
+        self.assertNotIn("publish", self.events)
+        self.assertEqual(len(self.uploads), 6)
+
+    def test_rebuild_requires_explicit_opt_in(self):
+        self.prepare_rebuild()
+        self.args.resume_rebuild = False
+        with self.assertRaisesRegex(ValueError, "远端标签"):
+            self.execute()
+        self.assertEqual(self.uploads, [])
+
+    def test_rebuild_requires_explicit_source(self):
+        self.prepare_rebuild()
+        self.args.source_commit = None
+        with self.assertRaisesRegex(ValueError, "远端标签"):
+            self.execute()
+        self.assertEqual(self.uploads, [])
+
+    def test_rebuild_requires_recorded_original_tag(self):
+        path = self.prepare_rebuild()
+        state = json.loads(path.read_text())
+        state["tag_commit"] = "c" * 40
+        release.write_json(path, state)
+        with self.assertRaisesRegex(ValueError, "远端标签"):
+            self.execute()
+        self.assertEqual(self.uploads, [])
+
+    def test_rebuild_requires_recorded_rebuild_decision(self):
+        path = self.prepare_rebuild()
+        state = json.loads(path.read_text())
+        state["rebuild"] = False
+        release.write_json(path, state)
+        with self.assertRaisesRegex(ValueError, "远端标签"):
+            self.execute()
+        self.assertEqual(self.uploads, [])
+
+    def test_rebuild_option_cannot_create_a_tag(self):
+        self.args.resume_rebuild = True
+        with self.assertRaisesRegex(ValueError, "不会创建或移动标签"):
+            self.execute()
+        self.assertNotIn("push-tag", self.events)
+        self.assertEqual(self.uploads, [])
+
+    def test_rebuild_rejects_draft(self):
+        self.prepare_rebuild()
+        self.github.value["draft"] = True
+        with self.assertRaisesRegex(ValueError, "已公开"):
+            self.execute()
+        self.assertNotIn("publish", self.events)
+        self.assertEqual(self.uploads, [])
+
+    def test_rebuild_rejects_non_manual_workflow(self):
+        self.prepare_rebuild()
+        self.github.event = "push"
+        with self.assertRaisesRegex(ValueError, "手动"):
+            self.execute()
+        self.assertEqual(self.uploads, [])
 
     def test_cos_failure_preserves_website_and_resume_reuses_tag_and_release(self):
         self.fail_cos = True

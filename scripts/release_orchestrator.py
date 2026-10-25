@@ -330,7 +330,14 @@ def execute(args, github=None):
     source = state.get("source_commit") or args.source_commit or remote_commit or git(ait, "rev-parse", "origin/main")
     if not re.fullmatch(r"[0-9a-f]{40}", source) or (args.source_commit and source != args.source_commit):
         raise ValueError("源 commit 应为完整 SHA，且需与已有编排记录一致。")
-    if remote_commit is not None and remote_commit != source:
+    rebuilt = remote_commit is not None and remote_commit != source
+    if getattr(args, "resume_rebuild", False) and not rebuilt:
+        raise ValueError("重建恢复要求已存在的原标签与重建源码不同；不会创建或移动标签。")
+    if rebuilt and not (
+        getattr(args, "resume_rebuild", False) and args.source_commit
+        and state.get("rebuild") is True
+        and state.get("tag_commit") == state.get("original_source_commit") == remote_commit
+    ):
         raise ValueError("远端标签指向其他 commit，保留已有标签并停止。")
     git(ait, "merge-base", "--is-ancestor", source, "origin/main")
     verify_source(ait, source, plan["tag"], directory / "version-check")
@@ -349,6 +356,8 @@ def execute(args, github=None):
         print(f"ait 构建：{run['status']} {run.get('conclusion') or ''} {run['html_url']}", flush=True)
 
     release, run = github.wait_ready(plan, source, directory, args.wait_seconds, args.poll_seconds, progress)
+    if rebuilt and (release.get("draft") or run.get("event") != "workflow_dispatch"):
+        raise ValueError("重建恢复只接受已公开、来源校验通过的手动 Release 构建。")
     names = release_assets(plan)
     fingerprint = asset_fingerprint(release, names)
     if state.get("assets") is not None and state["assets"] != fingerprint:
@@ -440,6 +449,8 @@ def main():
         child.add_argument("version", help="明确的正式版本号，例如 0.2.0")
         if name == "run":
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
+            child.add_argument("--resume-rebuild", action="store_true",
+                               help="恢复已公开的同版本重建；必须显式指定源 SHA，状态需记录原标签 commit")
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
