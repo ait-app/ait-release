@@ -4,9 +4,11 @@
 
 ```mermaid
 flowchart LR
-  A[ait 标签与构建] --> B[发布 GitHub Release]
+  A[ait 标签与构建] --> B[准备 GitHub Draft]
   B --> C[下载并校验 DMG ZIP blockmap 与 daemon 归档]
-  C --> D[上传 COS 版本目录并验证公开地址]
+  C --> P[保持 Draft 暂停等待继续]
+  P --> G[用户继续后 finalize GitHub Release]
+  G --> D[上传 COS 版本目录并验证公开地址]
   D --> M[最后发布并验证 latest-macos.json]
   M --> E[更新 ait-web 并验证构建]
   E --> F[同步 ait-server 登录页下载入口并验证构建]
@@ -34,13 +36,21 @@ flowchart LR
 ./scripts/release plan 0.2.0
 ```
 
-执行完整链路：
+准备 Draft 并在附件校验完成后暂停：
 
 ```sh
 ./scripts/release run 0.2.0 --source-commit <完整commit-SHA>
 ```
 
-也可省略 `--source-commit`，由编排解析并锁定来源。`run` 会创建并推送新版本标签、公开发布 GitHub Release、上传 COS，以及修改本地 ait-web 和 ait-server 下载入口文件；它是实际执行命令，包含最后覆盖根目录 macOS JSON 清单。
+也可省略 `--source-commit`，由编排解析并锁定来源。默认 `run` 会创建并推送新版本标签、等待 Draft 构建并下载校验附件，然后记录 `github-draft-ready` 和 `awaiting_confirmation: true`。此时 GitHub Release 保持 Draft，COS、根目录清单和两个下载入口等待继续。重复执行普通 `run` 仍停在此处。
+
+用户明确继续后执行：
+
+```sh
+./scripts/release run 0.2.0 --continue
+```
+
+继续时重新核对源码、工作流、附件指纹与本地文件，再执行 **finalize GitHub Release**（公开发布并设为 latest），随后上传 COS、覆盖根目录 macOS JSON 清单，以及修改并验证本地 ait-web 和 ait-server 下载入口。继续授权写入状态；后续失败可用同版本普通 `run` 恢复，无需重复确认。通用发布请求执行默认暂停流程；`--continue` 用于已得到继续指令的执行。
 
 查询本地执行记录：
 
@@ -51,20 +61,20 @@ flowchart LR
 已有正式版曾按用户要求同版本重建、原标签保留时，可恢复该批产物的后续链路：
 
 ```sh
-./scripts/release run 0.2.0 --source-commit <重建的完整commit-SHA> --resume-rebuild
+./scripts/release run 0.2.0 --source-commit <重建的完整commit-SHA> --resume-rebuild --continue
 ```
 
 此选项要求已有状态明确记录 `rebuild: true`、`tag_commit` 与 `original_source_commit`，两项原提交均必须等于当前远端标签；还需显式指定已合入 main 的重建源码。只接受已公开的 Release，且 BUILD-INFO 对应的手动 release 工作流必须成功、源码一致，附件继续逐项校验；不移动标签，也不触发重建。未传该选项时，标签与源码不一致仍然停止。同版本已安装用户需重新下载安装，不能依靠更高版本更新提示。
 
 ## 步骤与完成条件
 
-### 1. 发布 ait
+### 1. 准备 ait Draft
 
 确认三个仓库与远端、源码版本、两个下载入口工作区和 COS 鉴权后，锁定源 commit 并保存状态。服务端入口结构在创建标签前检查；动态入口核对下载路由与版本请求，旧静态入口核对 URL 与版本。已有更高静态版本或无法识别的结构会停止本次编排。若 `v<version>` 不存在，推送该 commit 的标签以触发 `.github/workflows/release.yml`。已有标签必须指向同一个 commit。
 
 等待该发布构建成功。使用 `BUILD-INFO.json` 中的源 commit、标签、版本和工作流地址核对来源，并检查该工作流确实属于 ait 的 release 工作流。Release 必须有唯一且非空的 DMG、ZIP、两份 blockmap、两个独立 daemon 归档、`latest-mac.yml`、`SHA256SUMS` 与 `BUILD-INFO.json`。独立 daemon 归档由包含 ADR-158 的 ait release 工作流生成；更早版本没有这两个附件，不能用本编排补跑。
 
-ait 的现有工作流默认创建 Draft Release。上述检查通过后，编排将其发布为正式版并核验公开状态。已有正式 Release 直接复核使用。GitHub 若已有更高正式版本，则停止更新旧版本。
+ait 的现有工作流默认创建 Draft Release。保持草稿状态完成下一步下载校验。GitHub 若已有更高正式版本，则停止更新旧版本。
 
 ### 2. 下载并校验安装文件与独立 daemon
 
@@ -77,6 +87,14 @@ ait 的现有工作流默认创建 Draft Release。上述检查通过后，编�
 - `BUILD-INFO.json`。
 
 安装文件、更新清单、两个 daemon 归档和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub API digest 也需一致。下载前后复核附件 ID 等信息，避免在附件替换过程中混用不同构建。
+
+### 暂停与继续：finalize GitHub Release
+
+校验完成后，复核远端仍为 Draft，保存状态和报告后正常退出。`status` 显示 `github-draft-ready`、`github_release.draft: true`、附件摘要和继续命令；此状态表示准备完成，正式发布仍待继续。Draft 附件通过已登录的 GitHub CLI 下载校验，公开下载验证留在正式发布之后。
+
+收到用户继续指令后使用 `--continue`，复核通过才发布 Release 并核验公开状态，然后进入 COS 步骤。附件被替换或校验失败会在 finalize 前停止。
+
+恢复历史已公开的 Release 时保留公开状态；缺少继续授权的记录停在 `github-published` 并显示 `awaiting_confirmation: true`，等待 `--continue` 执行后续链路。报告如实记录已公开状态，既不退回 Draft，也不重新创建 Release。已记录的继续授权在失败恢复时仍然有效。
 
 ### 3. 上传 COS
 
@@ -128,7 +146,7 @@ Linux 桌面仍使用 GitHub Release 的下载入口。官网已指向更高版�
 
 由旧根目录布局产生的记录不会自动迁移；仅当旧记录停在 prepared、没有上传或入口修改时，可备份该记录后从同一已存在的标签重新开始。已有公开文件或下载入口改动时先核对记录与远端内容。
 
-失败后重新执行同一版本的 `run` 命令。每次会复核已有标签、构建、附件和 COS 内容，并重新校验本地文件；已发布 Release 不重复创建，已有相同 COS 对象不覆盖。工作流失败时停止，按其失败日志修复或重跑对应工作流，成功后再恢复。默认等待构建最多三小时，可用 `--wait-seconds` 调整。
+失败后重新执行同一版本的 `run` 命令。尚未得到继续授权时，恢复仍停在 Draft 校验完成的位置；已用 `--continue` 授权后，恢复会继续后续链路。每次会复核已有标签、构建、附件和 COS 内容，并重新校验本地文件；已发布 Release 不重复创建，已有相同 COS 对象不覆盖。工作流失败时停止，按其失败日志修复或重跑对应工作流，成功后再恢复。默认等待构建最多三小时，可用 `--wait-seconds` 调整。
 
 本地产物完整且重新计算的 SHA-256、大小、构建来源均匹配当前 Release 时，复用本地文件；复用前后同样核对远端附件指纹。文件缺失或校验失败时重新下载；远端附件被替换时保留原记录并停止，不能把旧缓存当作新构建。
 

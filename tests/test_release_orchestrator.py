@@ -119,7 +119,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.uploads = []
         self.plan = release.release_plan("0.2.0")
         self.github = FakeGitHub(self.plan, self.events)
-        self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1)
+        self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1,
+                                    continue_release=True)
         self.tag_exists = False
         self.tag_commit = SHA
         self.fail_cos = False
@@ -200,15 +201,74 @@ class ReleaseFlowTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             return release.execute(self.args, self.github)
 
-    def test_full_flow_publishes_then_downloads_then_mirrors_then_updates(self):
+    def test_default_run_pauses_with_verified_draft_and_unchanged_downloads(self):
+        del self.args.continue_release
+        result = self.execute()
+        self.assertEqual(result["phase"], "github-draft-ready")
+        self.assertTrue(result["awaiting_confirmation"])
+        self.assertTrue(result["github_release"]["draft"])
+        self.assertIsNone(result["github_release"]["published_at"])
+        self.assertEqual(result["continue_command"], "./scripts/release run 0.2.0 --continue")
+        self.assertEqual(set(result["checksums"]), set(release.mirrored_assets(self.plan)))
+        self.assertEqual(self.events, ["push-tag", "download"])
+        self.assertEqual(self.uploads, [])
+        for name, content in self.original.items():
+            self.assertEqual((self.web / name).read_text(), content)
+        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
+        directory = self.root / "artifacts/releases/v0.2.0"
+        self.assertEqual(json.loads((directory / "report.json").read_text()), result)
+        self.assertEqual(release.summary(json.loads((directory / "state.json").read_text())), result)
+        self.assertEqual(self.execute()["phase"], "github-draft-ready")
+        self.assertTrue(self.github.value["draft"])
+        self.assertEqual(self.events, ["push-tag", "download"])
+
+    def test_continue_finalizes_verified_draft_then_runs_remaining_steps(self):
+        self.args.continue_release = False
+        self.execute()
+        self.args.continue_release = True
+        result = self.execute()
+        self.assertEqual(result["phase"], "complete")
+        self.assertFalse(result["github_release"]["draft"])
+        self.assertFalse(result["awaiting_confirmation"])
+        self.assertNotIn("continue_command", result)
+        self.assertEqual(self.events.count("push-tag"), 1)
+        self.assertEqual(self.events.count("download"), 1)
+        self.assertEqual(self.events.count("publish"), 1)
+        self.assertLess(self.events.index("download"), self.events.index("publish"))
+        self.assertLess(self.events.index("publish"), self.events.index("cos"))
+
+    def test_replaced_draft_assets_block_continuation_before_publication(self):
+        self.args.continue_release = False
+        self.execute()
+        self.github.value["assets"][0]["id"] = 999
+        self.args.continue_release = True
+        with self.assertRaisesRegex(ValueError, "附件已被替换"):
+            self.execute()
+        self.assertTrue(self.github.value["draft"])
+        self.assertNotIn("publish", self.events)
+        self.assertEqual(self.uploads, [])
+
+    def test_published_release_is_reported_truthfully_when_waiting_to_continue(self):
+        self.args.continue_release = False
+        self.github.value.update(draft=False, published_at="2026-10-18T00:00:00Z")
+        result = self.execute()
+        self.assertEqual(result["phase"], "github-published")
+        self.assertFalse(result["github_release"]["draft"])
+        self.assertTrue(result["awaiting_confirmation"])
+        self.assertEqual(self.uploads, [])
+        self.args.continue_release = True
+        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertNotIn("publish", self.events)
+
+    def test_full_flow_verifies_then_publishes_then_mirrors_then_updates(self):
         self.assertEqual(self.plan["ait_directory"], str(self.ait))
         self.assertEqual(self.plan["website_directory"], str(self.web))
         self.assertEqual(self.plan["server_directory"], str(self.server))
         self.assertIn("update-and-verify-ait-server-download", self.plan["steps"])
         result = self.execute()
         self.assertEqual(result["phase"], "complete")
-        self.assertLess(self.events.index("publish"), self.events.index("download"))
-        self.assertLess(self.events.index("download"), self.events.index("cos"))
+        self.assertLess(self.events.index("download"), self.events.index("publish"))
+        self.assertLess(self.events.index("publish"), self.events.index("cos"))
         self.assertLess(self.events.index("cos"), self.events.index("npm ci"))
         self.assertIn('href={product.macDmgMirror.url}', (self.web / website.PAGE).read_text())
         self.assertIn('class="button button-dark" href={product.latestRelease}', (self.web / website.PAGE).read_text())
@@ -253,6 +313,14 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertNotIn("push-tag", self.events)
         self.assertNotIn("publish", self.events)
         self.assertEqual(len(self.uploads), 6)
+
+    def test_rebuild_continuation_command_keeps_source_and_rebuild_option(self):
+        self.prepare_rebuild()
+        self.args.continue_release = False
+        result = self.execute()
+        self.assertEqual(result["continue_command"],
+                         f"./scripts/release run 0.2.0 --continue --source-commit {SHA} --resume-rebuild")
+        self.assertEqual(self.uploads, [])
 
     def test_rebuild_requires_explicit_opt_in(self):
         self.prepare_rebuild()
@@ -316,6 +384,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.assertEqual((self.web / name).read_text(), content)
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_cos = False
+        self.args.continue_release = False
         self.assertEqual(self.execute()["phase"], "complete")
         self.assertEqual(self.events.count("push-tag"), 1)
         self.assertEqual(self.events.count("publish"), 1)
@@ -324,6 +393,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.github.corrupt = "daemon-linux-x64.tar.gz"
         with self.assertRaisesRegex(ValueError, "SHA-256.*daemon-linux-x64"):
             self.execute()
+        self.assertNotIn("publish", self.events)
+        self.assertTrue(self.github.value["draft"])
         self.assertNotIn("cos", self.events)
         self.assertEqual((self.web / website.DAEMON_DOCS[0]).read_text(), self.original[website.DAEMON_DOCS[0]])
 
@@ -481,6 +552,17 @@ class ReleaseFlowTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             release.main()
         self.assertFalse((self.root / "artifacts").exists())
+        self.assertLess(self.plan["steps"].index("pause-before-finalize"),
+                        self.plan["steps"].index("finalize-github-release"))
+
+    def test_cli_requires_explicit_continue_flag(self):
+        for flags, expected in (([], False), (["--continue"], True)):
+            with self.subTest(flags=flags), \
+                 patch.object(sys, "argv", ["release", "run", "0.2.0", *flags]), \
+                 patch.object(release, "execute", return_value={}) as execute, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                release.main()
+            self.assertEqual(execute.call_args.args[0].continue_release, expected)
 
     def test_unexpected_local_edit_survives_a_partial_website_update(self):
         changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])

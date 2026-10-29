@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release Ait, mirror its DMG and standalone daemons to COS, and update downloads."""
+"""Prepare Ait's Draft Release; finalize, mirror and update downloads after continuation."""
 
 import argparse
 import fcntl
@@ -71,8 +71,10 @@ def release_plan(version):
         "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
         "server_directory": str(workspaces["ait-server"]),
         "cos_url": base + asset,
-        "steps": ["release-ait", "download-and-verify-assets", "upload-and-verify-cos", "publish-and-verify-macos-manifest",
+        "steps": ["prepare-github-draft", "download-and-verify-assets", "pause-before-finalize", "finalize-github-release",
+                  "upload-and-verify-cos", "publish-and-verify-macos-manifest",
                   "update-and-verify-ait-web", "update-and-verify-ait-server-download"],
+        "continue_command": f"./scripts/release run {version} --continue",
         "website_files": list(website.FILES),
         "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
         "website_delivery": "validated local changes",
@@ -289,6 +291,10 @@ def prepare_server_download(directory, state, plan):
 
 def summary(state):
     value = {key: item for key, item in state.items() if key not in ("website", "server_download")}
+    if state.get("awaiting_confirmation"):
+        value["continue_command"] = f"./scripts/release run {state['version']} --continue"
+        if state.get("rebuild"):
+            value["continue_command"] += f" --source-commit {state['source_commit']} --resume-rebuild"
     for key in ("website", "server_download"):
         step = state.get(key, {})
         value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
@@ -362,10 +368,9 @@ def execute(args, github=None):
     fingerprint = asset_fingerprint(release, names)
     if state.get("assets") is not None and state["assets"] != fingerprint:
         raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
-    published = github.publish(plan, release)
-    if asset_fingerprint(published, names) != fingerprint:
-        raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
-    state.update(phase="github-published", release_url=published["html_url"], assets=fingerprint)
+    state.update(phase="github-draft" if release.get("draft") else "github-published",
+                 release_url=release["html_url"], assets=fingerprint,
+                 github_release={"draft": release.get("draft"), "published_at": release.get("published_at")})
     write_json(state_path, state)
 
     print("核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
@@ -387,6 +392,33 @@ def execute(args, github=None):
             raise ValueError("复核缓存期间 GitHub 附件发生变化，已停止上传。")
         print("本地文件与当前 Release 的摘要、大小及来源一致，复用已校验产物。", flush=True)
     state.update(phase="download-verified", sha256=digests[plan["asset"]], checksums=digests)
+    write_json(state_path, state)
+
+    # Recheck the actual Draft state and assets before the pause or publication.
+    ready = github.release(plan["tag"])
+    if ready is None or asset_fingerprint(ready, names) != fingerprint:
+        raise ValueError("继续发布前 GitHub 附件发生变化，请核对 Release。")
+    state["github_release"] = {"draft": ready.get("draft"), "published_at": ready.get("published_at")}
+    if not (getattr(args, "continue_release", False) or state.get("continuation_authorized") is True):
+        state.update(phase="github-draft-ready" if ready.get("draft") else "github-published",
+                     awaiting_confirmation=True)
+        write_json(state_path, state)
+        report = summary(state)
+        write_json(directory / "report.json", report)
+        print("附件校验完成，等待继续；GitHub Release "
+              + ("保持 Draft。" if ready.get("draft") else "此前已公开。"), flush=True)
+        print(f"继续命令：{report['continue_command']}", flush=True)
+        return report
+
+    # Persist continuation so a failure later in this run can be retried normally.
+    state.update(continuation_authorized=True, awaiting_confirmation=False)
+    write_json(state_path, state)
+    print("Finalize GitHub Release：发布并核验正式版。", flush=True)
+    published = github.publish(plan, ready)
+    if asset_fingerprint(published, names) != fingerprint:
+        raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
+    state.update(phase="github-published", release_url=published["html_url"],
+                 github_release={"draft": published.get("draft"), "published_at": published.get("published_at")})
     write_json(state_path, state)
 
     # Upload one object at a time so a same-name conflict stops before later assets.
@@ -449,6 +481,8 @@ def main():
         child.add_argument("version", help="明确的正式版本号，例如 0.2.0")
         if name == "run":
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
+            child.add_argument("--continue", dest="continue_release", action="store_true",
+                               help="继续执行 finalize GitHub Release、COS 和下载入口更新；默认在 Draft 校验完成后暂停")
             child.add_argument("--resume-rebuild", action="store_true",
                                help="恢复已公开的同版本重建；必须显式指定源 SHA，状态需记录原标签 commit")
             child.add_argument("--wait-seconds", type=int, default=10800)
