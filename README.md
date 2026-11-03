@@ -14,13 +14,15 @@ ait 正式版的完整链路见 [发布编排](docs/ait-release.md)：准备 Git
 
 ```sh
 ./scripts/release plan 0.2.0
-./scripts/release run 0.2.0 --source-commit <完整commit-SHA>
+./scripts/release run 0.2.0 --source-commit <完整commit-SHA> --required-assets
 ./scripts/release status 0.2.0
 # 用户明确继续后：
 ./scripts/release run 0.2.0 --continue
 ```
 
 版本号仅为示例。`plan` 离线预览；`run` 默认停在已校验的 Draft，`--continue` 执行正式发布及后续步骤。继续授权会保存，后续失败可用同版本 `run` 恢复。最终生成官网入口修改并验证服务端动态入口；旧静态服务端入口也会同步修改。随后分别提交并合入默认分支；官网部署、服务端镜像发布和生产部署的实际完成状态分别记录。
+
+准备桌面版本时也需同步已提交的 iOS 原生元数据与本地 Pod 锁文件。`run` 从锁定源码检查原生版本、build number、本地 Pod 版本及 checksum，全部通过后才推送标签；具体步骤与 Node、Ruby、锁定 CocoaPods 的要求见 [准备发布源码](docs/ait-release.md#准备发布源码)。
 
 COS 的固定入口是 `./scripts/cos`，目标配置在 [config/cos.json](config/cos.json)。首次使用请按 [COS 设置说明](docs/cos.md) 创建发布子用户、绑定权限并在本机配置密钥。
 

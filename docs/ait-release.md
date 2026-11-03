@@ -5,7 +5,7 @@
 ```mermaid
 flowchart LR
   A[ait 标签与构建] --> B[准备 GitHub Draft]
-  B --> C[下载并校验 DMG ZIP blockmap 与 daemon 归档]
+  B --> C[下载并校验桌面和 COS 必需产物]
   C --> P[保持 Draft 暂停等待继续]
   P --> G[用户继续后 finalize GitHub Release]
   G --> D[上传 COS 版本目录并验证公开地址]
@@ -20,11 +20,17 @@ flowchart LR
 
 ## 准备发布源码
 
-1. 确定本次正式版本 `X.Y.Z`，在配置的 ait 工作区完成版本与发布内容准备，遵循该仓库的 `AGENTS.md` 和验证要求。Rust workspace、npm workspaces 和锁文件版本需一致。将准备好的源码合入远端 `main`。
+1. 确定本次正式版本 `X.Y.Z`，在配置的 ait 工作区完成版本与发布内容准备，遵循该仓库的 `AGENTS.md` 和验证要求。Rust workspace、npm workspaces 和锁文件版本需一致。**包括仅桌面发布，每次版本准备都必须完成 ait [发布指南中的 iOS 原生版本同步](https://github.com/ait-app/ait/blob/main/docs/operations/releasing.md#ios-原生版本同步)**：以生产身份运行 Expo prebuild，再用锁定的 CocoaPods 更新并以 `--deployment` 验证锁文件，将原生元数据一起合入远端 `main`。移动端构建与提交仍按本次明确授权执行。
 2. 在配置的 ait-web 与 ait-server 工作区处理已有改动，分别切换并同步 `main` 和 `master`。查看三个仓库的相关 `AGENTS.md`、ait-web 的 `README.md` 与 ait-server 的 `web/README.md`，确认 GitHub、Git 远端与 COS 访问可用。服务端下载链接源码同步只读取 Git 远端，不依赖 CNB Release API 权限。
 3. 明确要发布的 commit；编排只接受已属于 `ait` 的 `origin/main` 历史的源码。未指定 commit 时，新标签使用获取到的远端 `main`；恢复已有编排时继续使用记录中的 commit。
 
-源码版本不匹配时，编排会在创建标签前停止。它从锁定 commit 提取版本文件，执行 ait 自己的 `verify-release-version.mjs`；本机 ait 的 checkout 保持原位。
+源码校验从锁定 commit 提取文件，执行 ait 自己的 `verify-release-version.mjs`，并校验以下 iOS 数据：
+
+- `Info.plist` 的 `CFBundleShortVersionString` 与 `CFBundleVersion` 必须等于同一 commit 的 `getNativeReleaseVersion` 推导值；Cloud 上传构建号仍由 Apple 独立递增。
+- `Podfile.lock` 中本地 `ExpoTwoWayAudio` 的版本必须匹配其 npm package，checksum 必须匹配锁定 CocoaPods 对当前 podspec 生成的 JSON；同时核对本地来源路径与 `PODFILE CHECKSUM`。
+- `Gemfile`、`Gemfile.lock` 与 `Podfile.lock` 必须固定同一 CocoaPods 版本。本机运行编排需要 Node、Ruby 以及该版本的 CocoaPods；缺少 Ruby gems 时，先在 ait 的 `apps/mobile/ios` 执行 `bundle install`。
+
+上述校验全部通过后才允许推送标签。编排保持本机 ait checkout 原位，也不会自动修改或提交待发布源码；不一致时先按发布指南生成、验证并合入修复，再锁定新的源 commit。每次恢复也会复验这些字段，旧标签不包含后补修复时，使用包含修复的新提交重新构建。
 
 ## 预览与执行
 
@@ -39,7 +45,7 @@ flowchart LR
 准备 Draft 并在附件校验完成后暂停：
 
 ```sh
-./scripts/release run 0.2.0 --source-commit <完整commit-SHA>
+./scripts/release run 0.2.0 --source-commit <完整commit-SHA> --required-assets
 ```
 
 也可省略 `--source-commit`，由编排解析并锁定来源。默认 `run` 会创建并推送新版本标签、等待 Draft 构建并下载校验附件，然后记录 `github-draft-ready` 和 `awaiting_confirmation: true`。此时 GitHub Release 保持 Draft，COS、根目录清单和两个下载入口等待继续。重复执行普通 `run` 仍停在此处。
@@ -58,13 +64,15 @@ flowchart LR
 ./scripts/release status 0.2.0
 ```
 
-已有正式版曾按用户要求同版本重建、原标签保留时，可恢复该批产物的后续链路：
+已有版本按用户要求从最新 main 同版本重建、原标签保留时，先归档上一轮产物和状态，记录 `rebuild: true`、原标签 commit 与重建源码，再手动触发 ait 的 `release.yml`，明确传入 `tag` 与完整 `source_commit`。保持现有 Release 的 Draft/公开状态；用 `BUILD-INFO.json` 区分原标签与实际构建来源。构建成功后，恢复该批产物的下载校验：
 
 ```sh
-./scripts/release run 0.2.0 --source-commit <重建的完整commit-SHA> --resume-rebuild --continue
+./scripts/release run 0.2.0 --source-commit <重建的完整commit-SHA> --resume-rebuild --required-assets
 ```
 
-此选项要求已有状态明确记录 `rebuild: true`、`tag_commit` 与 `original_source_commit`，两项原提交均必须等于当前远端标签；还需显式指定已合入 main 的重建源码。只接受已公开的 Release，且 BUILD-INFO 对应的手动 release 工作流必须成功、源码一致，附件继续逐项校验；不移动标签，也不触发重建。未传该选项时，标签与源码不一致仍然停止。同版本已安装用户需重新下载安装，不能依靠更高版本更新提示。
+此选项要求已有状态明确记录 `rebuild: true`、`tag_commit` 与 `original_source_commit`，两项原提交均必须等于当前远端标签；还需显式指定已合入 main 的重建源码。BUILD-INFO 对应的手动 release 工作流必须成功、源码一致，附件继续逐项校验；该恢复命令不移动标签，也不触发重建。未传该选项时，标签与源码不一致仍然停止。
+
+Draft 重建在校验后仍暂停，不自动公开或上传 COS。默认在 Draft 阶段备齐下述桌面/COS 必需产物，用户继续后直接复验缓存并发布、上传，无需为同一批文件重复确认。已公开版本的恢复保留公开状态，后续 COS 与下载入口同样遵循继续授权。旧附件指纹与旧校验结果归档后保留，不可当作新构建通过的证据。同版本已安装用户需重新下载安装，不能依靠更高版本更新提示。
 
 ## 步骤与完成条件
 
@@ -76,17 +84,24 @@ flowchart LR
 
 ait 的现有工作流默认创建 Draft Release。保持草稿状态完成下一步下载校验。GitHub 若已有更高正式版本，则停止更新旧版本。
 
-### 2. 下载并校验安装文件与独立 daemon
+### 2. 在 Draft 阶段备齐桌面与 COS 必需文件
 
-从**指定标签**下载以下附件到临时目录，逐项核对成功后才保存到本次产物目录：
+默认使用 `--required-assets`，本地从**指定标签**下载以下文件到临时目录，逐项核对成功后保存到本次产物目录：
 
-- `Ait-<version>-macos-arm64.dmg`、`.zip` 与各自的 `.blockmap`。
-- builder 原始 `latest-mac.yml`。
-- `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz`。
-- `SHA256SUMS`。
-- `BUILD-INFO.json`。
+- `Ait-<version>-macos-arm64.dmg`、`.zip` 和本次生成的 `.dmg.blockmap`、`.zip.blockmap`：DMG 用于手动安装，ZIP 用于自动更新，blockmap 用于差分下载。
+- `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz`：本次默认范围中的独立 daemon 国内镜像。
+- `Ait-<version>-linux-amd64.deb`；如用户指定其他 Linux 格式，则按明确范围另行选择。
+- `SHA256SUMS`、`BUILD-INFO.json` 和 builder 原始 `latest-mac.yml`：分别用于校验、确认构建来源和生成根 COS JSON。
 
-安装文件、更新清单、两个 daemon 归档和构建信息的 SHA-256 必须与清单一致；大小和可用的 GitHub API digest 也需一致。下载前后复核附件 ID 等信息，避免在附件替换过程中混用不同构建。
+当前工作流对应 10 个本地文件，而非全部 19 个附件。每次使用明确的附件名或 `--pattern`，不下载 Windows 或额外 Linux 安装格式。已有文件与当前 Release 的 digest、大小一致时复用，只下载缺失或失效文件；下载范围写入状态，后续恢复沿用。
+
+其余附件通过正式工作流、GitHub digest 和 `SHA256SUMS` 中的摘要核对，不能把远端验证写成本地验证。Linux DEB 只在本地验证，不因此扩展 COS 上传范围。
+
+所有本地文件逐项核对实际 SHA-256、GitHub digest、大小与 checksum 文件；BUILD-INFO 必须对应锁定源码和成功的正式工作流。下载前后复核附件 ID 等信息，避免混用不同构建。builder 清单保留真实 SHA-512、size、releaseDate，生成 COS JSON 时再次与 ZIP/DMG 字节核对。
+
+报告区分“本地下载校验”和“官方 CI / 远端元数据验证”。完成上述必需文件校验后才记录 Draft 已准备；不能将同一批 COS 文件留到继续阶段再要求用户确认下载。
+
+`--installers-only` 仅保留给用户明确要求 DMG、Linux DEB、SHA256SUMS 三文件的简化场景；这不是默认完整发布流程。它收到继续指令后只公开 GitHub，COS 仍需补齐必需产物。已有此类记录时，在用户授权补齐后使用 `--required-assets` 恢复：原三文件指纹必须保持一致，再扩展到完整清单。
 
 ### 暂停与继续：finalize GitHub Release
 

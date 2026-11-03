@@ -2,7 +2,7 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`。默认 `run` 在 GitHub Release 为 Draft 且附件校验完成后暂停；用户明确继续后，执行 `run <version> --continue`，依次 finalize GitHub Release → 上传并验证 COS 版本目录 → 最后发布并验证 `latest-macos.json` → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都核对这两个仓库的入口；官网与服务端生产部署状态分别报告。
+发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`；准备 Draft 时使用 `--required-assets`，按文档下载本次桌面/COS 必需产物、一种 Linux 安装包及校验元数据，不下载 Windows 或多余 Linux 格式。默认 `run` 在 GitHub Release 为 Draft 且附件校验完成后暂停；用户明确继续后，执行 `run <version> --continue`，复用已校验产物，依次 finalize GitHub Release → 上传并验证 COS 版本目录 → 最后发布并验证 `latest-macos.json` → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都核对这两个仓库的入口；官网与服务端生产部署状态分别报告。
 
 ## 仓库与目录
 
@@ -21,7 +21,7 @@
 
 默认发布范围为 ait 桌面、COS、ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
 
-1. 明确本次组件、版本和发布范围。ait 与 ait-server 版本独立；以实际远端、标签和发布记录确定版本。
+1. 明确本次组件、版本和发布范围。ait 与 ait-server 版本独立；以实际远端、标签和发布记录确定版本。每次准备 ait 版本（包括仅桌面发布）均按 [发布编排的源码准备](docs/ait-release.md#准备发布源码) 同步已提交的 iOS 原生元数据和本地 Pod 锁文件，校验通过后再打标签；移动端构建与提交仍以本次明确授权为准。
 2. 对涉及的每个仓库检查 `git status --short --branch` 和 `git remote -v`，核对上表目录与远端。保留已有未提交改动，获取远端状态后确定源 commit。默认分支从远端确认；当前 ait、ait-web 为 `main`，ait-server 为 `master`。
 3. 读取组件自己的发布入口，以该仓库当前流程和验证要求执行：
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。

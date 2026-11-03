@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import time
 from types import SimpleNamespace
 
 import cos_upload
+import ios_release
 import macos_manifest
 import server_download
 import website_release as website
@@ -93,6 +95,40 @@ def release_assets(plan):
     return (*mirrored_assets(plan), "latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
 
 
+def installer_assets(plan):
+    return (plan["asset"], f"Ait-{plan['version']}-linux-amd64.deb", "SHA256SUMS")
+
+
+def required_assets(plan):
+    return (*release_assets(plan), f"Ait-{plan['version']}-linux-amd64.deb")
+
+
+def verify_remote_build_info(release, plan, source, run):
+    info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": source,
+            "workflowCommit": run["head_sha"], "workflowRunUrl": run["html_url"]}
+    expected = hashlib.sha256((json.dumps(info, indent=2) + "\n").encode()).hexdigest()
+    fingerprint = asset_fingerprint(release, ["BUILD-INFO.json"])["BUILD-INFO.json"]
+    if fingerprint.get("digest") != "sha256:" + expected:
+        raise ValueError("远端 BUILD-INFO 摘要与本次源码和工作流不一致。")
+    return expected
+
+
+def verify_installers(directory, plan, fingerprint, source_commit):
+    sums = (directory / "SHA256SUMS").read_text()
+    checksums = {}
+    for name, expected in fingerprint.items():
+        path = directory / name
+        with path.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if path.stat().st_size != expected["size"] or expected.get("digest") != "sha256:" + actual:
+            raise ValueError(f"GitHub 安装包摘要或大小校验失败：{name}")
+        if name != "SHA256SUMS":
+            if actual != checksum_for(sums, name):
+                raise ValueError(f"SHA256SUMS 安装包校验失败：{name}")
+            checksums[name] = actual
+    return checksums
+
+
 def asset_fingerprint(release, names):
     if release.get("prerelease"):
         raise ValueError("官网正式版编排不接收 GitHub 预发布版本。")
@@ -119,7 +155,9 @@ def checksum_for(text, filename):
 
 def verify_download(directory, plan, fingerprint, source_commit):
     sums = (directory / "SHA256SUMS").read_text()
-    for name in (*mirrored_assets(plan), "latest-mac.yml", "BUILD-INFO.json"):
+    for name in fingerprint:
+        if name == "SHA256SUMS":
+            continue
         with (directory / name).open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if actual != checksum_for(sums, name):
@@ -193,7 +231,7 @@ class GitHub:
             arguments.extend(["--pattern", name])
         command(arguments)
 
-    def wait_ready(self, plan, source_commit, directory, timeout, interval, progress):
+    def wait_ready(self, plan, source_commit, directory, timeout, interval, progress, installers_only=False):
         deadline = time.monotonic() + timeout
         names = release_assets(plan)
         last = None
@@ -203,7 +241,7 @@ class GitHub:
                 sum(asset["name"] == name and asset.get("size", 0) > 0 for asset in release.get("assets", [])) == 1
                 for name in names
             )
-            if complete:
+            if complete and not installers_only:
                 asset_fingerprint(release, names)
                 with tempfile.TemporaryDirectory(dir=directory) as temporary:
                     self.download(plan["tag"], ["BUILD-INFO.json"], Path(temporary))
@@ -212,7 +250,9 @@ class GitHub:
                 run = self.api(f"actions/runs/{run_id}")
             else:
                 runs = self.api(f"actions/workflows/release.yml/runs?head_sha={source_commit}&per_page=100")["workflow_runs"]
-                candidates = [run for run in runs if run.get("head_branch") == plan["tag"] and run.get("event") == "push"]
+                candidates = [run for run in runs if
+                              (run.get("head_branch") == plan["tag"] and run.get("event") == "push")
+                              or (installers_only and run.get("event") == "workflow_dispatch")]
                 run = max(candidates, key=lambda item: item["id"]) if candidates else None
             if run is not None:
                 if run.get("head_sha") != source_commit or run.get("path", "").split("@")[0] != WORKFLOW:
@@ -226,6 +266,8 @@ class GitHub:
                         raise ValueError(f"ait 发布构建失败：{run.get('html_url')}。修复或重跑对应工作流后可恢复本编排。")
                     if not complete:
                         raise ValueError("工作流已成功，但 Release 附件尚不完整；核对 GitHub 状态后重试。")
+                    if installers_only:
+                        verify_remote_build_info(release, plan, source_commit, run)
                     return release, run
             time.sleep(interval)
         raise ValueError("等待 ait 发布构建超时；重新执行同一 run 命令继续检查已有标签和工作流。")
@@ -244,7 +286,8 @@ def verify_source(directory, commit, tag, output):
     # Execute Ait's own version verifier against files from the exact source commit.
     # The user's checked-out branch is left in place, even when it is behind main.
     package = json.loads(git(directory, "show", f"{commit}:package.json"))
-    paths = ["Cargo.toml", "package.json", "package-lock.json", "scripts/release-version.mjs", "scripts/verify-release-version.mjs"]
+    paths = ["Cargo.toml", "package.json", "package-lock.json", "scripts/release-version.mjs", "scripts/verify-release-version.mjs",
+             *ios_release.FILES]
     for workspace in package["workspaces"]:
         path = Path(workspace)
         if path.is_absolute() or ".." in path.parts or not path.parts:
@@ -254,8 +297,10 @@ def verify_source(directory, commit, tag, output):
     for name in paths:
         destination = output / name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(git(directory, "show", f"{commit}:{name}") + "\n")
+        # Preserve exact blob contents: native lockfiles include file checksums.
+        destination.write_text(command(["git", "-C", str(directory), "show", f"{commit}:{name}"]).stdout)
     command(["node", "scripts/verify-release-version.mjs", tag], cwd=output, capture=False)
+    ios_release.verify(output)
 
 
 def prepare_download_workspace(directory, state, plan, key, updater):
@@ -295,6 +340,9 @@ def summary(state):
         value["continue_command"] = f"./scripts/release run {state['version']} --continue"
         if state.get("rebuild"):
             value["continue_command"] += f" --source-commit {state['source_commit']} --resume-rebuild"
+        if state.get("local_download_scope") == "dmg-linux-deb-checksums":
+            value["continue_command"] = None
+            value["continuation_note"] = "本轮只允许 DMG、Linux 安装包和 checksum；后续 COS 产物来源及下载范围尚待明确。"
     for key in ("website", "server_download"):
         step = state.get(key, {})
         value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
@@ -315,6 +363,12 @@ def execute(args, github=None):
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / "state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
+    complete_required = (getattr(args, "required_assets", False)
+                         or state.get("local_download_scope") == "desktop-cos-required")
+    installers_only = not complete_required and (getattr(args, "installers_only", False)
+                       or state.get("local_download_scope") == "dmg-linux-deb-checksums")
+    if installers_only:
+        state["local_download_scope"] = "dmg-linux-deb-checksums"
     if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
         raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
     ait, web, server = (Path(plan[key]) for key in ("ait_directory", "website_directory", "server_directory"))
@@ -361,28 +415,55 @@ def execute(args, github=None):
         write_json(state_path, state)
         print(f"ait 构建：{run['status']} {run.get('conclusion') or ''} {run['html_url']}", flush=True)
 
-    release, run = github.wait_ready(plan, source, directory, args.wait_seconds, args.poll_seconds, progress)
-    if rebuilt and (release.get("draft") or run.get("event") != "workflow_dispatch"):
-        raise ValueError("重建恢复只接受已公开、来源校验通过的手动 Release 构建。")
-    names = release_assets(plan)
+    release, run = github.wait_ready(plan, source, directory, args.wait_seconds, args.poll_seconds, progress,
+                                     installers_only=installers_only)
+    if rebuilt and run.get("event") != "workflow_dispatch":
+        raise ValueError("重建恢复只接受来源校验通过的手动 Release 构建。")
+    names = required_assets(plan) if complete_required else installer_assets(plan) if installers_only else release_assets(plan)
+    if installers_only:
+        verify_remote_build_info(release, plan, source, run)
     fingerprint = asset_fingerprint(release, names)
     if state.get("assets") is not None and state["assets"] != fingerprint:
-        raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
+        previous = state["assets"]
+        if (complete_required and state.get("local_download_scope") == "dmg-linux-deb-checksums"
+                and set(previous) <= set(fingerprint)
+                and all(fingerprint[name] == expected for name, expected in previous.items())):
+            state["previous_installer_assets"] = previous
+        else:
+            raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
+    if complete_required:
+        state["local_download_scope"] = "desktop-cos-required"
+        state.pop("pending_cos_artifact_source", None)
     state.update(phase="github-draft" if release.get("draft") else "github-published",
                  release_url=release["html_url"], assets=fingerprint,
                  github_release={"draft": release.get("draft"), "published_at": release.get("published_at")})
     write_json(state_path, state)
 
-    print("核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
+    print("仅下载并核对 DMG、Linux DEB 和 SHA256SUMS。" if installers_only else
+          "核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
+    verifier = verify_installers if installers_only else verify_download
     try:
         if not all(re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or "") for item in fingerprint.values()):
             raise ValueError("附件缺少远端 SHA-256 digest，本次重新下载。")
-        digests = verify_download(directory, plan, fingerprint, source)
+        digests = verifier(directory, plan, fingerprint, source)
     except (OSError, ValueError):
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
             staging = Path(temporary)
-            github.download(plan["tag"], names, staging)
-            digests = verify_download(staging, plan, fingerprint, source)
+            missing = []
+            for name in names:
+                cached = directory / name
+                expected = fingerprint[name]
+                valid = cached.is_file() and cached.stat().st_size == expected["size"]
+                if valid:
+                    with cached.open("rb") as stream:
+                        valid = expected.get("digest") == "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+                if valid:
+                    shutil.copy2(cached, staging / name)
+                else:
+                    missing.append(name)
+            if missing:
+                github.download(plan["tag"], missing, staging)
+            digests = verifier(staging, plan, fingerprint, source)
             if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
                 raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
             for name in names:
@@ -407,7 +488,10 @@ def execute(args, github=None):
         write_json(directory / "report.json", report)
         print("附件校验完成，等待继续；GitHub Release "
               + ("保持 Draft。" if ready.get("draft") else "此前已公开。"), flush=True)
-        print(f"继续命令：{report['continue_command']}", flush=True)
+        if report.get("continue_command"):
+            print(f"继续命令：{report['continue_command']}", flush=True)
+        else:
+            print(report["continuation_note"], flush=True)
         return report
 
     # Persist continuation so a failure later in this run can be retried normally.
@@ -420,6 +504,15 @@ def execute(args, github=None):
     state.update(phase="github-published", release_url=published["html_url"],
                  github_release={"draft": published.get("draft"), "published_at": published.get("published_at")})
     write_json(state_path, state)
+
+    if installers_only:
+        state.update(pending_cos_artifact_source=True,
+                     delivery_status="github-published-cos-pending")
+        write_json(state_path, state)
+        report = summary(state)
+        write_json(directory / "report.json", report)
+        print("GitHub Release 已公开；保留三文件下载范围，COS 所需其他产物的来源尚待明确。", flush=True)
+        return report
 
     # Upload one object at a time so a same-name conflict stops before later assets.
     print("上传 COS 并校验公开下载地址。", flush=True)
@@ -484,7 +577,11 @@ def main():
             child.add_argument("--continue", dest="continue_release", action="store_true",
                                help="继续执行 finalize GitHub Release、COS 和下载入口更新；默认在 Draft 校验完成后暂停")
             child.add_argument("--resume-rebuild", action="store_true",
-                               help="恢复已公开的同版本重建；必须显式指定源 SHA，状态需记录原标签 commit")
+                               help="恢复已有同版本重建；必须显式指定源 SHA，状态需记录原标签 commit，默认保持 Draft 暂停")
+            child.add_argument("--installers-only", action="store_true",
+                               help="简化验证：仅下载 DMG、Linux DEB 和 SHA256SUMS；继续时只公开 GitHub，不扩大下载")
+            child.add_argument("--required-assets", action="store_true",
+                               help="下载桌面/COS 必需产物及 Linux DEB，复用已校验缓存；不下载 Windows 或其他 Linux 格式")
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
