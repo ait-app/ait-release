@@ -10,20 +10,23 @@ cp config.toml.example config.toml
 
 编辑 `config.toml` 的 `[workspaces]` 即可调整三个仓库的位置。模板 [config.toml.example](config.toml.example) 默认使用同级目录；也支持绝对路径、`~/` 和含空格的目录。相对路径以 `config.toml` 所在目录为基准，与命令运行时的当前目录无关。发布编排和 CNB 入口统一读取该文件，缺失或配置错误会给出提示。`config.toml` 已被 Git 忽略，本仓库只维护示例模板。
 
-发布分为两条独立工作流，见 [常规 beta release](docs/ait-release.md) 和 [稳定版推广](docs/stable-promotion.md)。
+发布分为两条独立工作流，见 [常规 release](docs/ait-release.md) 和 [COS 稳定版推广](docs/stable-promotion.md)。
 
 ```sh
-# 常规流程：构建、校验后自动公开 Prerelease 并分发 COS beta
+# 常规流程：GitHub 正式 Release/Latest + COS beta，到此完成
 ./scripts/release plan 0.2.2
 ./scripts/release run 0.2.2 --source-commit <完整commit-SHA> --required-assets
 ./scripts/release status 0.2.2
 
-# 用户明确要求稳定推广时，复用同批产物
+# 只 finalize GitHub：正式 Release + Latest，不调用 COS/网站/服务端
+./scripts/release finalize 0.2.2
+
+# 用户明确要求 COS 稳定推广时，复用同批产物
 ./scripts/release plan 0.2.2 --workflow stable
 ./scripts/release promote 0.2.2
 ```
 
-版本号仅为示例。常规 run 没有 Draft ready 暂停，保留 GitHub Latest、COS 稳定清单和线上稳定入口；旧 --continue 已移除。promote 才负责稳定清单/下载入口、官网 PR 与 Pages 部署、服务端生产验证。beta-complete 与 stable-complete 分别记录，稳定完成要求线上验证，不再仅指本地构建通过。
+版本号仅为示例。常规 run 自动发布 GitHub 正式 Release 并更新 Latest，COS 只更新 Beta，记录 release-complete 后停止。GitHub 的正式版/Latest 不等于 COS 的 latest/stable：COS 稳定清单、下载入口、官网部署和服务端生产验证只由独立 promote 执行。finalize 只完成 GitHub，记录 github-finalized；stable-complete 则要求官网和服务端线上验证。Draft ready 不暂停，旧 --continue 已移除。
 
 准备桌面版本时也需同步已提交的 iOS 原生元数据与本地 Pod 锁文件。`run` 从锁定源码检查原生版本、build number、本地 Pod 版本及 checksum，全部通过后才推送标签；具体步骤与 Node、Ruby、锁定 CocoaPods 的要求见 [准备发布源码](docs/ait-release.md#准备发布源码)。
 

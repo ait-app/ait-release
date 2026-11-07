@@ -2,9 +2,11 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-开始 release、恢复构建或分发 beta 时，读取 [Ait 发布编排](docs/ait-release.md)，执行 `./scripts/release plan|run|status <version>`。常规 `run` 自动完成源码校验、构建与附件校验 → GitHub 公开 Prerelease（保留 Latest）→ 上传并验证 COS 六个版本文件 → 只更新并验证 `channels.beta`；Draft 是中间状态，校验成功后直接分发，不设 Draft ready 人工暂停。使用 `--required-assets` 下载桌面/COS 必需文件、一种 Linux 安装包和校验元数据，复用有效缓存；Windows 和额外 Linux 格式仅远端核验。
+开始或继续 release 时，读取 [Ait 发布编排](docs/ait-release.md)，执行 `./scripts/release plan|run|status <version>`。常规 `run` 自动完成源码/产物校验 → GitHub 正式 Release 并设为 Latest（`draft=false`、`prerelease=false`）→ COS 六个版本文件与 `channels.beta` 分发，完成后停止。Draft ready 不暂停；COS 的顶层稳定版本、手动下载、`channels.latest` 与服务端 stable 别名保持原值。GitHub 正式版/Latest 与 COS 稳定通道是两个独立发布范围。使用 `--required-assets` 下载桌面/COS 必需文件、一种 Linux 安装包和校验元数据，复用有效缓存；Windows 和额外 Linux 格式仅远端核验。
 
-用户明确要求稳定版推广时，另读 [稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。该流程复用同批 beta 产物，负责 GitHub 正式版/Latest、COS 稳定清单与手动下载入口、官网 PR/Pages 部署，以及服务端生产入口验证。常规 release 仅操作 ait 与 COS beta；稳定清单、官网和服务端的写入与上线均属于 promote。旧 `--continue` 已移除，历史继续授权不再触发稳定推广。稳定流程分别报告官网、服务端和异步 AUR 状态，仅在线验证成功后标记对应入口上线。
+用户只要求 finalize GitHub、取消 Prerelease 或更新 GitHub Latest 时，执行 `./scripts/release finalize <version>`：复核已有来源和附件，只公开正式 Release 并更新 GitHub Latest，不调用 COS、官网或服务端。通用 finalize 指令属于此范围。
+
+仅在用户明确要求 **COS 稳定通道/下载入口上线** 时，读取 [COS 稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。它复用同批产物，负责 COS 稳定清单与手动下载入口、官网 PR/Pages 部署和服务端生产入口验证，不更改 GitHub Release/Latest。旧 `--continue` 已移除，历史继续授权不构成 COS 稳定推广授权。官网和服务端分别记录线上验证结果，仅验证成功后报告上线。
 
 ## 仓库与目录
 
@@ -21,7 +23,7 @@
 
 ## 开始一次 release
 
-常规发布范围为 ait 桌面、GitHub Prerelease 和 COS beta；稳定版推广另包含 ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
+常规发布范围为 ait 桌面、GitHub 正式 Release/Latest 和 COS beta；仅 GitHub finalize 不涉及 COS。COS 稳定版推广另包含 ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
 
 1. 明确本次组件、版本和发布范围。ait 与 ait-server 版本独立；以实际远端、标签和发布记录确定版本。每次准备 ait 版本（包括仅桌面发布）均按 [发布编排的源码准备](docs/ait-release.md#准备发布源码) 同步已提交的 iOS 原生元数据和本地 Pod 锁文件，校验通过后再打标签；移动端构建与提交仍以本次明确授权为准。
 2. 常规 release 检查 ait，稳定推广再检查 ait-web 与 ait-server。对涉及的每个仓库检查 `git status --short --branch` 和 `git remote -v`，核对上表目录与远端。保留已有未提交改动，获取远端状态后确定源 commit。默认分支从远端确认；当前 ait、ait-web 为 `main`，ait-server 为 `master`。
@@ -29,8 +31,8 @@
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
-4. 先验证产物和 GitHub 来源，再公开 Prerelease、上传 COS 并最后更新 beta 清单。稳定推广时使用已验证的同批产物更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
-5. 常规 release 交付 beta 版本、源码、GitHub/COS 地址和摘要，标明稳定入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
+4. 先验证产物和 GitHub 来源，再公开 GitHub 正式 Release 并更新 Latest、上传 COS 并最后只更新 beta 清单。稳定推广时使用已验证的同批产物更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
+5. 常规 release 交付版本、源码、GitHub 正式版/Latest、COS Beta 地址和摘要，标明 COS 稳定清单及下载入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
 
 ## 平台访问
 
