@@ -219,6 +219,8 @@ def main():
     manifest = commands.add_parser("publish-macos", help="复核版本目录文件后，最后发布根目录 macOS 清单")
     manifest.add_argument("directory", type=Path)
     manifest.add_argument("--version", required=True)
+    manifest.add_argument("--channel", choices=("latest", "beta"), default="latest",
+                          help="更新通道；beta 仅修改 channels.beta，保留稳定版入口与 latest")
     for command in (check, upload, manifest):
         command.add_argument("--env-file", type=Path, default=ROOT / ".env.cos")
     upload.add_argument("file", type=Path)
@@ -232,7 +234,8 @@ def main():
         return
     if args.command == "publish-macos":
         import macos_manifest
-        print(json.dumps(macos_manifest.publish(args.directory, args.version.removeprefix("v"), args.env_file), ensure_ascii=False, indent=2))
+        print(json.dumps(macos_manifest.publish(args.directory, args.version.removeprefix("v"), args.env_file,
+                                               channel=args.channel), ensure_ascii=False, indent=2))
         return
     plan = upload_plan(args.file, args.version, args.sha256, args.version_directory) if args.command == "upload" else None
     result = {"status": "dry-run", **plan} if plan is not None and args.dry_run else remote_operation(args, plan)
