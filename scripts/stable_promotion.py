@@ -1,4 +1,4 @@
-"""Promote existing beta artifacts and complete stable production delivery."""
+"""Promote existing release artifacts to COS stable and production downloads."""
 
 from pathlib import Path
 
@@ -10,8 +10,8 @@ import website_release as website
 
 def execute(args, github=None):
     plan, directory, state, ready, github = release.prepare_artifacts(args, github, promotion=True)
-    if ready.get("draft"):
-        raise ValueError("稳定推广要求已公开的 beta；请先执行 release run。")
+    if ready.get("draft") or ready.get("prerelease") or not ready.get("published_at"):
+        raise ValueError("COS 稳定推广要求已公开的 GitHub 正式 Release；请先执行 release finalize。")
     web, server = (Path(plan[key]) for key in ("website_directory", "server_directory"))
     for name, path in (("ait-web", web), ("ait-server", server)):
         if release.git(path, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != release.REPOS[name]:
@@ -23,14 +23,14 @@ def execute(args, github=None):
     release.prepare_server_download(server, state, plan)
     release.save_state(directory, state)
 
-    published = github.promote(plan, ready)
-    if release.asset_fingerprint(published, state["remote_assets"]) != state["remote_assets"]:
+    current = github.release(plan["tag"])
+    if current is None or release.asset_fingerprint(current, state["remote_assets"]) != state["remote_assets"]:
         raise ValueError("稳定推广期间附件发生变化，停止更新入口。")
-    state.update(phase="stable-github-published", release_url=published["html_url"],
-                 github_release={"draft": False, "prerelease": False, "published_at": published.get("published_at")})
+    if current.get("draft") or current.get("prerelease") or not current.get("published_at"):
+        raise ValueError("GitHub 正式 Release 状态发生变化，停止 COS 稳定推广。")
+    state["phase"] = "stable-artifacts-verified"
     release.save_state(directory, state)
     release.mirror_assets(directory, state, plan)
-    github.require_latest(plan["version"])
     state["macos_manifest"] = release.macos_manifest.publish(directory, plan["version"], release.ROOT / ".env.cos", channel="latest")
     state["phase"] = "stable-manifest-verified"
     release.save_state(directory, state)
@@ -61,13 +61,6 @@ def execute(args, github=None):
     state["phase"] = "stable-website-deployed"
     checkpoint()
     promotion["server"] = release_delivery.verify_server(server, directory, plan, args)
-    if not promotion.get("aur_dispatch"):
-        # A prerelease -> stable transition is not the initial published event.
-        release.command(["gh", "workflow", "run", "publish-aur.yml", "--repo", release.REPOSITORY,
-                         "--ref", plan["tag"], "-f", f"tag={plan['tag']}"])
-        promotion["aur_dispatch"] = {"status": "requested", "tag": plan["tag"],
-                                     "workflow": "publish-aur.yml"}
-        checkpoint()
     promotion["status"] = "complete"
     state["phase"] = "stable-complete"
     checkpoint()

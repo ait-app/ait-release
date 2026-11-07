@@ -1,6 +1,6 @@
 # macOS COS 目录与更新清单
 
-常规 `release run` 先公开 GitHub Prerelease、上传并验证文件，最后仅发布根 JSON 的 beta 通道；独立 `release promote` 才更新稳定清单、手动下载和生产入口。文件名和字节与明确标签的 GitHub Release 一致，保留旧版本目录供已安装客户端获取旧 blockmap。
+常规 `release run` 公开 GitHub 正式 Release 并更新 GitHub Latest，上传并验证 COS 文件后只发布根 JSON 的 beta 通道；独立 `release promote` 才更新 COS 稳定清单、手动下载和生产入口。`release finalize` 仅操作 GitHub，不调用本清单链路。文件名和字节与明确标签的 GitHub Release 一致，保留旧版本目录供已安装客户端获取旧 blockmap。
 
 ```text
 latest-macos.json
@@ -21,7 +21,7 @@ DMG 供手动下载安装，ZIP 供 macOS 自动更新。当前 ait 工作流生
 2. 上传版本目录的文件；每个对象核对大小与 SHA-256 元数据、匿名 HEAD，以及单段 Range GET 的首字节和 Content-Range。
 3. 读取真实 builder 清单，验证版本、ZIP 存在、每个更新文件的 SHA-512 与大小、顶层兼容摘要和 releaseDate。示例清单中的摘要与大小不能用作发布数据。
 4. 生成根 JSON：常规 run 仅更新 `channels.beta`，保留顶层稳定版本、macos 和 latest；promote 才更新顶层 `version`、两个 DMG URL 和 `channels.latest`。通道保留 builder 字段，将资源 URL 与兼容 path 改为 `files/v<version>/<filename>`，保留其他通道/自定义字段并阻止目标通道版本回退。
-5. 所有文件都可下载后，最后覆盖根目录 `latest-macos.json`，设置 `Content-Type: application/json`、`Cache-Control: no-cache`、`public-read`。核对公开 JSON 字节、大小、摘要和响应头；仅稳定推广继续更新官网与服务端下载入口，常规 beta 流程到此完成。
+5. 所有文件都可下载后，最后覆盖根目录 `latest-macos.json`，设置 `Content-Type: application/json`、`Cache-Control: no-cache`、`public-read`。核对公开 JSON 字节、大小、摘要和响应头；仅稳定推广继续更新官网与服务端下载入口，常规 run 在 GitHub 正式版/Latest 和 COS Beta 均验证通过后完成。
 
 `files/` 是 AIT Server 的路由前缀，COS 对象路径中没有这一层。安装文件不可覆盖，只有固定根 JSON 是可变指针；本工作区串行执行 release，清单写入另持本机全局锁。上传后失败可重试，旧版本目录保持可用。
 

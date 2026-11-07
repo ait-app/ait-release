@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Distribute verified Ait builds to beta; promote stable through a separate workflow."""
+"""Publish GitHub Release/Latest and COS beta; promote COS stable separately."""
 
 import argparse
 import fcntl
@@ -54,7 +54,9 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
-def release_plan(version, workflow="beta"):
+def release_plan(version, workflow="release"):
+    if workflow == "beta":  # Compatibility with the previous COS-beta plan name.
+        workflow = "release"
     version = version.removeprefix("v")
     website.stable_version(version)
     workspaces = load_workspaces(ROOT)
@@ -74,10 +76,14 @@ def release_plan(version, workflow="beta"):
         "server_directory": str(workspaces["ait-server"]),
         "cos_url": base + asset,
         "workflow": workflow,
-        "steps": (["prepare-github-draft", "download-and-verify-assets", "publish-github-prerelease",
-                   "upload-and-verify-cos", "publish-and-verify-beta-manifest"] if workflow == "beta" else
-                  ["verify-existing-beta", "promote-github-stable", "verify-cos", "publish-stable-manifest",
-                   "update-and-verify-downloads", "merge-and-deploy-website", "verify-production-entries"]),
+        "steps": {
+            "release": ["prepare-github-draft", "download-and-verify-assets", "finalize-github-release-and-latest",
+                        "upload-and-verify-cos", "publish-and-verify-beta-manifest", "release-complete"],
+            "github": ["verify-existing-artifacts", "finalize-github-release-and-latest"],
+            "stable": ["verify-existing-release", "verify-cos", "publish-stable-manifest",
+                       "update-and-verify-downloads", "merge-and-deploy-website", "verify-production-entries"],
+        }[workflow],
+        "finalize_command": f"./scripts/release finalize {version}",
         "promote_command": f"./scripts/release promote {version}",
         "website_files": list(website.files(workspaces["ait-web"]) if workflow == "stable" and workspaces["ait-web"].is_dir() else website.FILES),
         "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
@@ -87,7 +93,7 @@ def release_plan(version, workflow="beta"):
         "server_download_check_directory": str(workspaces["ait-server"] / "web"),
         "server_download_delivery": "local checks and production entry verification; separate server deployment when needed",
     }
-    if workflow == "beta":
+    if workflow != "stable":
         for key in list(plan):
             if key.startswith(("website_", "server_download_")):
                 del plan[key]
@@ -198,7 +204,8 @@ class GitHub:
         if latest is not None:
             tag = latest["tag_name"].removeprefix("v")
             if website.stable_version(tag) > website.stable_version(version):
-                raise ValueError("GitHub 已有更新的正式版，停止将官网指向旧版本。")
+                raise ValueError("GitHub 已有更新的正式版，停止将 Latest 回退到旧版本。")
+        return latest
 
     def download(self, tag, names, directory):
         arguments = ["gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", str(directory)]
@@ -245,30 +252,17 @@ class GitHub:
             time.sleep(interval)
         raise ValueError("等待 ait 发布构建超时；重新执行同一 run 命令继续检查已有标签和工作流。")
 
-    def publish_beta(self, plan, release):
-        # A stable release resumed through run must never be demoted to prerelease.
-        was_draft = release.get("draft")
-        if was_draft:
+    def finalize(self, plan, release):
+        latest = self.require_latest(plan["version"])
+        if (release.get("draft") or release.get("prerelease")
+                or latest is None or latest.get("tag_name") != plan["tag"]):
             command(["gh", "release", "edit", plan["tag"], "--repo", REPOSITORY,
-                     "--draft=false", "--prerelease", "--latest=false"])
-        published = self.release(plan["tag"])
-        if published is None or published.get("draft") or not published.get("published_at"):
-            raise ValueError("GitHub beta 尚未公开发布。")
-        if was_draft and not published.get("prerelease"):
-            raise ValueError("GitHub beta 必须标记为 prerelease。")
-        return published
-
-    def promote(self, plan, release):
-        self.require_latest(plan["version"])
-        if release.get("draft"):
-            raise ValueError("稳定推广要求已公开的 beta；请先执行 release run。")
-        command(["gh", "release", "edit", plan["tag"], "--repo", REPOSITORY,
-                 "--draft=false", "--prerelease=false", "--latest"])
+                     "--draft=false", "--prerelease=false", "--latest"])
         published = self.release(plan["tag"])
         latest = self.api("releases/latest")
         if (published is None or published.get("draft") or published.get("prerelease")
                 or not published.get("published_at") or latest.get("tag_name") != plan["tag"]):
-            raise ValueError("GitHub Release 尚未公开发布。")
+            raise ValueError("GitHub 正式 Release 或 Latest 尚未完成，请重跑 finalize。")
         return published
 
 
@@ -330,13 +324,15 @@ def summary(state):
     value.pop("continue_command", None)
     value["awaiting_confirmation"] = False
     if state.get("awaiting_confirmation"):
-        value["legacy_state_note"] = "旧记录停在 Draft；新 run 会自动完成 beta 分发。稳定推广使用 promote。"
+        value["legacy_state_note"] = "旧记录停在 Draft；run 自动完成 GitHub 正式版/Latest 和 COS beta。仅 GitHub 使用 finalize。"
     value["resume_command"] = f"./scripts/release run {state['version']} --required-assets"
     value["promote_command"] = f"./scripts/release promote {state['version']}"
+    value["finalize_command"] = f"./scripts/release finalize {state['version']}"
     if state.get("rebuild"):
         options = f" --source-commit {state['source_commit']} --resume-rebuild"
         value["resume_command"] += options
         value["promote_command"] += options
+        value["finalize_command"] += options
     for key in ("website", "server_download"):
         step = state.get(key, {})
         value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
@@ -350,19 +346,19 @@ def summary(state):
     return value
 
 
-def prepare_artifacts(args, github=None, *, promotion=False):
-    plan = release_plan(args.version, "stable" if promotion else "beta")
+def prepare_artifacts(args, github=None, *, promotion=False, github_only=False):
+    plan = release_plan(args.version, "stable" if promotion else "github" if github_only else "release")
     directory = ROOT / "artifacts/releases" / plan["tag"]
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / "state.json"
-    if promotion and not state_path.exists():
-        raise ValueError("稳定推广要求已有发布记录；请先运行 release run 完成 beta 分发。")
+    if (promotion or github_only) and not state_path.exists():
+        raise ValueError("要求已有发布记录；请先运行 release run 准备本次发布。")
     state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
     if getattr(args, "installers_only", False):
         raise ValueError("beta 分发需要完整必需产物，使用 --required-assets。")
     if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
         raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
-    state["phase"] = "stable-preparing" if promotion else "beta-preparing"
+    state["phase"] = "stable-preparing" if promotion else "github-finalize-preparing" if github_only else "release-preparing"
     if promotion:
         state.setdefault("promotion", {})["status"] = "running"
     save_state(directory, state)
@@ -373,9 +369,10 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     if git(ait, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("ait 存在未提交改动，请先准备并合入本次发布源码。")
     command(["gh", "auth", "status"])
-    cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
+    if not github_only:
+        cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
     github = github or GitHub()
-    if promotion:
+    if not promotion:
         github.require_latest(plan["version"])
     git(ait, "fetch", "origin", "main")
     refs = git(ait, "ls-remote", "--tags", "origin", f"refs/tags/{plan['tag']}", f"refs/tags/{plan['tag']}^{{}}")
@@ -396,13 +393,11 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     git(ait, "merge-base", "--is-ancestor", source, "origin/main")
     verify_source(ait, source, plan["tag"], directory / "version-check")
     state["source_commit"] = source
-    if state["phase"] == "pending":
-        state["phase"] = "prepared"
     write_json(state_path, state)
 
     if remote_commit is None:
-        if promotion:
-            raise ValueError("稳定推广不会创建标签或重新构建；请先完成 beta 分发。")
+        if promotion or github_only:
+            raise ValueError("此操作不会创建标签或重新构建；请先运行 release run。")
         print(f"推送 {plan['tag']}，触发 ait 发布构建：{source}", flush=True)
         git(ait, "push", "origin", f"{source}:refs/tags/{plan['tag']}")
 
@@ -507,27 +502,42 @@ def mirror_assets(directory, state, plan):
     save_state(directory, state)
 
 
-def execute(args, github=None):
-    if getattr(args, "continue_release", False):
-        raise ValueError("--continue 已移除；常规 run 自动分发 beta，稳定版使用 release promote。")
-    plan, directory, state, ready, github = prepare_artifacts(args, github)
-    print("自动公开 GitHub beta（prerelease，保留 Latest）。", flush=True)
-    published = github.publish_beta(plan, ready)
+def finalize_github(plan, directory, state, github):
+    # This step only edits GitHub; COS beta/stable are independent distribution channels.
+    current = github.release(plan["tag"])
+    if current is None or asset_fingerprint(current, state["remote_assets"]) != state["remote_assets"]:
+        raise ValueError("finalize 前 GitHub 附件发生变化，停止发布。")
+    published = github.finalize(plan, current)
     if asset_fingerprint(published, state["remote_assets"]) != state["remote_assets"]:
         raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
-    state.update(phase="beta-github-published", release_url=published["html_url"],
+    state.update(phase="github-finalized", release_url=published["html_url"],
                  github_release={"draft": published.get("draft"), "prerelease": published.get("prerelease", False),
                                  "published_at": published.get("published_at")})
+    state["github_finalization"] = {"status": "published-and-verified", "latest": plan["tag"],
+                                     "scope": "GitHub Release and Latest only", "cos_writes": False}
+    state.pop("continuation_authorized", None)
     save_state(directory, state)
+    return summary(state)
+
+
+def finalize(args, github=None):
+    plan, directory, state, _, github = prepare_artifacts(args, github, github_only=True)
+    return finalize_github(plan, directory, state, github)
+
+
+def execute(args, github=None):
+    if getattr(args, "continue_release", False):
+        raise ValueError("--continue 已移除；run 自动发布，finalize 仅完成 GitHub，promote 单独推广 COS 稳定版。")
+    plan, directory, state, _, github = prepare_artifacts(args, github)
+    print("公开 GitHub 正式 Release 并更新 Latest；COS 仅分发 beta。", flush=True)
+    finalize_github(plan, directory, state, github)
     mirror_assets(directory, state, plan)
     state["phase"] = "beta-cos-verified"
     save_state(directory, state)
     manifest = macos_manifest.publish(directory, plan["version"], ROOT / ".env.cos", channel="beta")
     state["beta_delivery"] = {"status": "published-and-verified", "manifest": manifest,
                                "github_public": True, "stable_entries": "unchanged"}
-    state["phase"] = "beta-complete"
-    # Previous stable continuation authorization must never change the run workflow.
-    state.pop("continuation_authorized", None)
+    state["phase"] = "release-complete"
     save_state(directory, state)
     return summary(state)
 
@@ -540,12 +550,12 @@ def promote(args, github=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("plan", "run", "promote", "status"):
+    for name in ("plan", "run", "finalize", "promote", "status"):
         child = commands.add_parser(name)
         child.add_argument("version", help="明确的正式版本号，例如 0.2.0")
         if name == "plan":
-            child.add_argument("--workflow", choices=("beta", "stable"), default="beta")
-        if name in ("run", "promote"):
+            child.add_argument("--workflow", choices=("release", "beta", "github", "stable"), default="release")
+        if name in ("run", "finalize", "promote"):
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
             child.add_argument("--resume-rebuild", action="store_true",
                                help="恢复已有同版本重建；显式指定源 SHA，保留原标签")
@@ -554,7 +564,7 @@ def main():
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
-    plan = release_plan(args.version, getattr(args, "workflow", "stable" if args.action == "promote" else "beta"))
+    plan = release_plan(args.version, getattr(args, "workflow", "stable" if args.action == "promote" else "github" if args.action == "finalize" else "release"))
     if args.action == "plan":
         result = {"status": "plan-only", **plan}
     elif args.action == "status":
@@ -570,7 +580,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError("此工作区已有发布编排运行，请等待该进程完成。") from None
-            result = promote(args) if args.action == "promote" else execute(args)
+            result = {"run": execute, "finalize": finalize, "promote": promote}[args.action](args)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

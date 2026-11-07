@@ -68,9 +68,12 @@ class FakeGitHub:
                                  for index, (name, body) in enumerate(self.payloads.items(), 1)]}
         self.corrupt = None
         self.event = "push"
+        self.latest = None
 
     def require_latest(self, version):
-        pass
+        if self.latest and website.stable_version(self.latest.removeprefix("v")) > website.stable_version(version):
+            raise ValueError("GitHub 已有更新的正式版")
+        return {"tag_name": self.latest} if self.latest else None
 
     def wait_ready(self, plan, source, directory, timeout, interval, progress, *, rebuild=False):
         run = {"id": 123, "status": "completed", "conclusion": "success", "html_url": self.info["workflowRunUrl"],
@@ -78,19 +81,14 @@ class FakeGitHub:
         progress(run)
         return self.value, run
 
-    def publish_beta(self, plan, value):
-        if value["draft"]:
-            self.events.append("beta-publish")
+    def finalize(self, plan, value):
+        self.require_latest(plan["version"])
+        if value["draft"] or value["prerelease"] or self.latest != plan["tag"]:
+            self.events.append("github-finalize")
             self.value["draft"] = False
-            self.value["prerelease"] = True
+            self.value["prerelease"] = False
             self.value["published_at"] = "2026-10-18T00:00:00Z"
-        return self.value
-
-    def promote(self, plan, value):
-        if value['draft']:
-            raise ValueError('先执行 beta')
-        self.events.append('promote')
-        self.value['prerelease'] = False
+            self.latest = plan["tag"]
         return self.value
 
     def download(self, tag, names, directory):
@@ -210,7 +208,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.events.append('server-online')
         return {'verified': True}
 
-    def execute(self, source_error=None, *, promote=False):
+    def execute(self, source_error=None, *, promote=False, github_only=False):
         with patch.object(release, "git", side_effect=self.git), \
              patch.object(release, "command", side_effect=self.command), \
              patch.object(release, "verify_source", side_effect=source_error), \
@@ -220,7 +218,9 @@ class ReleaseFlowTests(unittest.TestCase):
              patch.object(release_delivery, "publish_website", side_effect=self.deliver_website), \
              patch.object(release_delivery, "verify_server", side_effect=self.deliver_server), \
              contextlib.redirect_stdout(io.StringIO()):
-            return release.promote(self.args, self.github) if promote else release.execute(self.args, self.github)
+            if promote:
+                return release.promote(self.args, self.github)
+            return release.finalize(self.args, self.github) if github_only else release.execute(self.args, self.github)
 
     def test_invalid_ios_source_stops_before_tag_publish_and_download(self):
         with self.assertRaisesRegex(ValueError, "iOS 版本"):
@@ -298,7 +298,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertTrue(self.github.value["draft"])
         self.assertNotIn("push-tag", self.events)
-        self.assertNotIn("beta-publish", self.events)
+        self.assertNotIn("github-finalize", self.events)
         self.assertEqual(self.uploads, [])
 
 
@@ -319,16 +319,16 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_cos = False
         self.args.continue_release = False
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertEqual(self.events.count("push-tag"), 1)
-        self.assertEqual(self.events.count("beta-publish"), 1)
+        self.assertEqual(self.events.count("github-finalize"), 1)
 
 
     def test_corrupt_daemon_archive_never_reaches_cos_or_website(self):
         self.github.corrupt = "daemon-linux-x64.tar.gz"
         with self.assertRaisesRegex(ValueError, "SHA-256.*daemon-linux-x64"):
             self.execute()
-        self.assertNotIn("beta-publish", self.events)
+        self.assertNotIn("github-finalize", self.events)
         self.assertTrue(self.github.value["draft"])
         self.assertNotIn("cos", self.events)
         self.assertEqual((self.web / website.DAEMON_DOCS[0]).read_text(), self.original[website.DAEMON_DOCS[0]])
@@ -339,7 +339,7 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.execute()
         self.fail_cos = False
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertEqual(self.events.count("download"), 1)
 
 
@@ -351,7 +351,7 @@ class ReleaseFlowTests(unittest.TestCase):
         path = self.root / "artifacts/releases" / self.plan["tag"] / name
         path.write_bytes(b"corrupt cached archive")
         self.fail_cos = False
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertEqual(self.events.count("download"), 2)
         self.assertEqual(path.read_bytes(), self.github.payloads[name])
 
@@ -363,7 +363,7 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.execute()
         self.fail_cos = False
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertEqual(self.events.count("download"), 2)
 
 
@@ -407,7 +407,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.assertEqual((self.web / name).read_text(), content)
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_manifest = False
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
 
 
     def test_corrupt_dmg_never_reaches_cos_or_website(self):
@@ -436,41 +436,41 @@ class ReleaseFlowTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             release.main()
         self.assertFalse((self.root / "artifacts").exists())
-        self.assertEqual(self.plan["workflow"], "beta")
+        self.assertEqual(self.plan["workflow"], "release")
         self.assertNotIn("pause-before-finalize", self.plan["steps"])
         self.assertNotIn("website_checks", self.plan)
 
-    def test_default_run_distributes_public_beta_without_stable_side_effects(self):
+    def test_default_run_publishes_formal_latest_and_cos_beta_without_stable_side_effects(self):
         del self.args.continue_release
         result = self.execute()
-        self.assertEqual(result["phase"], "beta-complete")
+        self.assertEqual(result["phase"], "release-complete")
         self.assertFalse(result["awaiting_confirmation"])
         self.assertFalse(result["github_release"]["draft"])
-        self.assertTrue(result["github_release"]["prerelease"])
+        self.assertFalse(result["github_release"]["prerelease"])
+        self.assertEqual(self.github.latest, "v0.2.0")
         self.assertNotIn("continue_command", result)
         self.assertEqual(result["promote_command"], "./scripts/release promote 0.2.0")
         self.assertEqual(len(result["assets"]), 10)
         self.assertEqual(self.uploads, list(release.mirrored_assets(self.plan)))
-        self.assertLess(self.events.index("download"), self.events.index("beta-publish"))
-        self.assertLess(self.events.index("beta-publish"), self.events.index("cos"))
+        self.assertLess(self.events.index("download"), self.events.index("github-finalize"))
+        self.assertLess(self.events.index("github-finalize"), self.events.index("cos"))
         self.assertEqual(self.events[-1], "manifest:beta")
         self.assertNotIn("promote", self.events)
         self.assertFalse(any(event.startswith(("npm", "server:")) for event in self.events))
         for name, content in self.original.items():
             self.assertEqual((self.web / name).read_text(), content)
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertEqual(self.events.count("download"), 1)
-        self.assertEqual(self.events.count("beta-publish"), 1)
+        self.assertEqual(self.events.count("github-finalize"), 1)
 
-    def test_beta_does_not_depend_on_other_repositories_or_newer_stable(self):
+    def test_release_does_not_depend_on_website_or_server_repositories(self):
         original = self.git
         def only_ait(directory, *args):
             self.assertEqual(directory, self.ait)
             return original(directory, *args)
-        with patch.object(self, "git", side_effect=only_ait), \
-             patch.object(self.github, "require_latest", side_effect=AssertionError("stable guard")):
-            self.assertEqual(self.execute()["phase"], "beta-complete")
+        with patch.object(self, "git", side_effect=only_ait):
+            self.assertEqual(self.execute()["phase"], "release-complete")
 
     def test_legacy_continuation_authorization_never_promotes_stable(self):
         self.execute()
@@ -479,7 +479,7 @@ class ReleaseFlowTests(unittest.TestCase):
         state.update(phase="github-draft-ready", awaiting_confirmation=True, continuation_authorized=True)
         path.write_text(json.dumps(state))
         self.events.clear()
-        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertNotIn("promote", self.events)
         self.assertNotIn("manifest:latest", self.events)
 
@@ -503,9 +503,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(result["promotion"]["status"], "complete")
         self.assertNotIn("push-tag", self.events)
         self.assertNotIn("download", self.events)
-        self.assertNotIn("beta-publish", self.events)
+        self.assertNotIn("github-finalize", self.events)
         self.assertNotIn("manifest:beta", self.events)
-        self.assertLess(self.events.index("promote"), self.events.index("manifest:latest"))
         self.assertLess(self.events.index("manifest:latest"), self.events.index("npm ci"))
         self.assertLess(self.events.index("website-deploy"), self.events.index("server-online"))
         self.assertIn(self.plan["cos_url"], (self.web / website.SITE).read_text())
@@ -545,46 +544,108 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(state["promotion"]["status"], "running")
 
     def test_cli_has_distinct_workflows_and_rejects_continue(self):
-        for action in ("run", "promote"):
+        for action in ("run", "finalize", "promote"):
             with patch.object(sys, "argv", ["release", action, "0.2.0"]), \
                  patch.object(release, "execute", return_value={}) as beta, \
+                 patch.object(release, "finalize", return_value={}) as github, \
                  patch.object(release, "promote", return_value={}) as stable, \
                  contextlib.redirect_stdout(io.StringIO()):
                 release.main()
             self.assertEqual(beta.call_count, int(action == "run"))
             self.assertEqual(stable.call_count, int(action == "promote"))
+            self.assertEqual(github.call_count, int(action == "finalize"))
         with patch.object(sys, "argv", ["release", "run", "0.2.0", "--continue"]), \
              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             release.main()
 
-    def test_github_beta_is_public_prerelease_without_latest_and_never_demotes_stable(self):
+    def test_github_finalize_sets_formal_release_and_latest_for_draft_prerelease_or_public_release(self):
         github = release.GitHub()
         old = dict(self.github.value)
-        published = {**old, "draft": False, "prerelease": True, "published_at": "2026-11-08T00:00:00Z"}
-        with patch.object(github, "release", return_value=published), patch.object(release, "command") as command:
-            github.publish_beta(self.plan, old)
-        argv = command.call_args.args[0]
-        self.assertIn("--prerelease", argv)
-        self.assertIn("--latest=false", argv)
-        for value in (published, {**published, "prerelease": False}):
-            with patch.object(github, "release", return_value=value), patch.object(release, "command") as command:
-                github.publish_beta(self.plan, value)
-            command.assert_not_called()
+        published = {**old, "draft": False, "prerelease": False, "published_at": "2026-11-08T00:00:00Z"}
+        for value in (old, {**published, "prerelease": True}, published):
+            with self.subTest(value=value["draft"], prerelease=value["prerelease"]), \
+                 patch.object(github, "require_latest", return_value={"tag_name": "v0.1.9"}), \
+                 patch.object(github, "release", return_value=published), \
+                 patch.object(github, "api", return_value={"tag_name": "v0.2.0"}), \
+                 patch.object(release, "command") as command:
+                github.finalize(self.plan, value)
+                argv = command.call_args.args[0]
+                self.assertIn("--draft=false", argv)
+                self.assertIn("--prerelease=false", argv)
+                self.assertIn("--latest", argv)
 
-    def test_github_stable_promotion_checks_actual_latest(self):
+    def test_github_finalize_is_idempotent_for_existing_formal_latest(self):
+        github = release.GitHub()
+        value = {**self.github.value, "draft": False, "prerelease": False, "published_at": "2026-11-08T00:00:00Z"}
+        with patch.object(github, "require_latest", return_value={"tag_name": "v0.2.0"}), \
+             patch.object(github, "api", return_value={"tag_name": "v0.2.0"}), \
+             patch.object(github, "release", return_value=value), patch.object(release, "command") as command:
+            github.finalize(self.plan, value)
+        command.assert_not_called()
+
+    def test_github_finalize_checks_actual_latest(self):
         github = release.GitHub()
         beta = {**self.github.value, "draft": False, "prerelease": True, "published_at": "2026-11-08T00:00:00Z"}
         stable = {**beta, "prerelease": False}
         with patch.object(github, "require_latest"), patch.object(github, "release", return_value=stable), \
              patch.object(github, "api", return_value={"tag_name": "v0.1.9"}), patch.object(release, "command"), \
              self.assertRaises(ValueError):
-            github.promote(self.plan, beta)
+            github.finalize(self.plan, beta)
 
-    def test_promotion_explicitly_dispatches_aur_once_after_online_verification(self):
+    def test_cos_stable_promotion_does_not_edit_github_or_dispatch_workflows(self):
         self.execute()
-        result = self.execute(promote=True)
-        self.assertEqual(result["promotion"]["aur_dispatch"],
-                         {"status": "requested", "tag": "v0.2.0", "workflow": "publish-aur.yml"})
+        self.github.latest = "v0.3.0"  # COS can deliberately lag behind GitHub Latest.
+        original = self.command
+        commands = []
+        def record(arguments, **kwargs):
+            commands.append(arguments)
+            return original(arguments, **kwargs)
+        with patch.object(self, "command", side_effect=record):
+            self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
+        self.assertFalse(any(args[:3] in (["gh", "release", "edit"], ["gh", "workflow", "run"]) for args in commands))
+        self.assertEqual(self.github.latest, "v0.3.0")
+
+    def test_github_only_finalize_has_no_cos_calls_and_keeps_existing_beta_record(self):
+        self.execute()
+        path = self.root / "artifacts/releases/v0.2.0/state.json"
+        beta = json.loads(path.read_text())["beta_delivery"]
+        self.github.value.update(draft=False, prerelease=True)
+        self.github.latest = "v0.1.9"
+        self.events.clear()
+        self.uploads.clear()
+        with patch.object(self, "cos", side_effect=AssertionError("No COS, including preflight")), \
+             patch.object(self, "manifest", side_effect=AssertionError("No COS manifest")):
+            result = self.execute(github_only=True)
+        self.assertEqual(result["phase"], "github-finalized")
+        self.assertFalse(result["github_release"]["draft"])
+        self.assertFalse(result["github_release"]["prerelease"])
+        self.assertEqual(self.github.latest, "v0.2.0")
+        self.assertEqual(result["beta_delivery"], beta)
+        self.assertEqual(self.events, ["github-finalize"])
+        self.assertEqual(self.uploads, [])
+
+    def test_github_only_finalize_requires_existing_record_without_starting_a_build(self):
+        with patch.object(self, "cos", side_effect=AssertionError("No COS")), \
+             self.assertRaisesRegex(ValueError, "已有发布记录"):
+            self.execute(github_only=True)
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.tag_exists)
+
+    def test_github_plan_and_legacy_beta_plan_show_correct_boundaries(self):
+        github_plan = release.release_plan("0.2.0", "github")
+        self.assertEqual(github_plan["steps"], ["verify-existing-artifacts", "finalize-github-release-and-latest"])
+        self.assertNotIn("website_checks", github_plan)
+        self.assertEqual(release.release_plan("0.2.0", "beta")["workflow"], "release")
+        stable_plan = release.release_plan("0.2.0", "stable")
+        self.assertFalse(any("github" in step for step in stable_plan["steps"]))
+
+    def test_older_github_release_stops_before_latest_or_cos_changes(self):
+        self.github.latest = "v0.3.0"
+        with self.assertRaisesRegex(ValueError, "更新的正式版"):
+            self.execute()
+        self.assertNotIn("github-finalize", self.events)
+        self.assertNotIn("cos", self.events)
+        self.assertEqual(self.github.latest, "v0.3.0")
 
     def test_all_website_languages_and_historical_notes_are_preserved(self):
         for name in ("platforms", "daemon"):

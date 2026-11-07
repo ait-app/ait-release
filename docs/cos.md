@@ -13,7 +13,7 @@
 
 `upload --version-directory` 上传带版本号的安装文件及伴随文件。`publish-macos` 是唯一可覆盖根目录 `latest-macos.json` 的入口：先复核版本目录文件，再从本次 builder 清单生成真实元数据并公开验证。完整顺序、服务端路由与首次上线配置见 [macOS 更新清单](macos-updates.md)。GitHub 的 `latest-mac.yml` 与 `SHA256SUMS` 保留在 Release，供生成和校验使用。
 
-只将已验证构建提供给 beta 用户时，使用 `publish-macos <产物目录> --version <版本> --channel beta`；它仅修改 `channels.beta`，保留稳定版版本、DMG 入口和 `channels.latest`。省略 `--channel` 仍按稳定版发布。
+常规 release 在 GitHub 上发布正式版并更新 Latest，在 COS 上仅分发 Beta。只更新 COS Beta 时，使用 `publish-macos <产物目录> --version <版本> --channel beta`；它仅修改 `channels.beta`，保留稳定版版本、DMG 入口和 `channels.latest`。省略 `--channel` 仍按稳定版发布。
 
 ## 第一次准备腾讯云凭据
 
