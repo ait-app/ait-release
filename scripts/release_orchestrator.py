@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Ait's Draft Release; finalize, mirror and update downloads after continuation."""
+"""Distribute verified Ait builds to beta; promote stable through a separate workflow."""
 
 import argparse
 import fcntl
@@ -54,7 +54,7 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
-def release_plan(version):
+def release_plan(version, workflow="beta"):
     version = version.removeprefix("v")
     website.stable_version(version)
     workspaces = load_workspaces(ROOT)
@@ -64,7 +64,7 @@ def release_plan(version):
         raise ValueError("macOS 更新路由要求 config/cos.json 的 key_prefix 为空。")
     base = f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/v{version}/"
     daemons = website.daemon_assets(version)
-    return {
+    plan = {
         "version": version, "tag": f"v{version}", "repository": REPOSITORY, "asset": asset,
         "daemon_assets": daemons, "daemon_cos_urls": {name: base + name for name in daemons},
         "macos_assets": macos_manifest.assets(version),
@@ -73,18 +73,25 @@ def release_plan(version):
         "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
         "server_directory": str(workspaces["ait-server"]),
         "cos_url": base + asset,
-        "steps": ["prepare-github-draft", "download-and-verify-assets", "pause-before-finalize", "finalize-github-release",
-                  "upload-and-verify-cos", "publish-and-verify-macos-manifest",
-                  "update-and-verify-ait-web", "update-and-verify-ait-server-download"],
-        "continue_command": f"./scripts/release run {version} --continue",
-        "website_files": list(website.FILES),
+        "workflow": workflow,
+        "steps": (["prepare-github-draft", "download-and-verify-assets", "publish-github-prerelease",
+                   "upload-and-verify-cos", "publish-and-verify-beta-manifest"] if workflow == "beta" else
+                  ["verify-existing-beta", "promote-github-stable", "verify-cos", "publish-stable-manifest",
+                   "update-and-verify-downloads", "merge-and-deploy-website", "verify-production-entries"]),
+        "promote_command": f"./scripts/release promote {version}",
+        "website_files": list(website.files(workspaces["ait-web"]) if workflow == "stable" and workspaces["ait-web"].is_dir() else website.FILES),
         "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
-        "website_delivery": "validated local changes",
+        "website_delivery": "PR, CI, merge, Pages deployment and public download verification",
         "server_download_files": list(server_download.FILES),
         "server_download_checks": [" ".join(arguments) for arguments in server_download.CHECKS],
         "server_download_check_directory": str(workspaces["ait-server"] / "web"),
-        "server_download_delivery": "validated manifest-backed entry or static changes; production deployment tracked separately",
+        "server_download_delivery": "local checks and production entry verification; separate server deployment when needed",
     }
+    if workflow == "beta":
+        for key in list(plan):
+            if key.startswith(("website_", "server_download_")):
+                del plan[key]
+    return plan
 
 
 def mirrored_assets(plan):
@@ -95,43 +102,11 @@ def release_assets(plan):
     return (*mirrored_assets(plan), "latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
 
 
-def installer_assets(plan):
-    return (plan["asset"], f"Ait-{plan['version']}-linux-amd64.deb", "SHA256SUMS")
-
-
 def required_assets(plan):
     return (*release_assets(plan), f"Ait-{plan['version']}-linux-amd64.deb")
 
 
-def verify_remote_build_info(release, plan, source, run):
-    info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": source,
-            "workflowCommit": run["head_sha"], "workflowRunUrl": run["html_url"]}
-    expected = hashlib.sha256((json.dumps(info, indent=2) + "\n").encode()).hexdigest()
-    fingerprint = asset_fingerprint(release, ["BUILD-INFO.json"])["BUILD-INFO.json"]
-    if fingerprint.get("digest") != "sha256:" + expected:
-        raise ValueError("远端 BUILD-INFO 摘要与本次源码和工作流不一致。")
-    return expected
-
-
-def verify_installers(directory, plan, fingerprint, source_commit):
-    sums = (directory / "SHA256SUMS").read_text()
-    checksums = {}
-    for name, expected in fingerprint.items():
-        path = directory / name
-        with path.open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        if path.stat().st_size != expected["size"] or expected.get("digest") != "sha256:" + actual:
-            raise ValueError(f"GitHub 安装包摘要或大小校验失败：{name}")
-        if name != "SHA256SUMS":
-            if actual != checksum_for(sums, name):
-                raise ValueError(f"SHA256SUMS 安装包校验失败：{name}")
-            checksums[name] = actual
-    return checksums
-
-
 def asset_fingerprint(release, names):
-    if release.get("prerelease"):
-        raise ValueError("官网正式版编排不接收 GitHub 预发布版本。")
     result = {}
     for name in names:
         assets = [asset for asset in release.get("assets", []) if asset["name"] == name]
@@ -231,7 +206,7 @@ class GitHub:
             arguments.extend(["--pattern", name])
         command(arguments)
 
-    def wait_ready(self, plan, source_commit, directory, timeout, interval, progress, installers_only=False):
+    def wait_ready(self, plan, source_commit, directory, timeout, interval, progress, *, rebuild=False):
         deadline = time.monotonic() + timeout
         names = release_assets(plan)
         last = None
@@ -241,7 +216,7 @@ class GitHub:
                 sum(asset["name"] == name and asset.get("size", 0) > 0 for asset in release.get("assets", [])) == 1
                 for name in names
             )
-            if complete and not installers_only:
+            if complete:
                 asset_fingerprint(release, names)
                 with tempfile.TemporaryDirectory(dir=directory) as temporary:
                     self.download(plan["tag"], ["BUILD-INFO.json"], Path(temporary))
@@ -251,8 +226,8 @@ class GitHub:
             else:
                 runs = self.api(f"actions/workflows/release.yml/runs?head_sha={source_commit}&per_page=100")["workflow_runs"]
                 candidates = [run for run in runs if
-                              (run.get("head_branch") == plan["tag"] and run.get("event") == "push")
-                              or (installers_only and run.get("event") == "workflow_dispatch")]
+                              (not rebuild and run.get("head_branch") == plan["tag"] and run.get("event") == "push")
+                              or (rebuild and run.get("event") == "workflow_dispatch")]
                 run = max(candidates, key=lambda item: item["id"]) if candidates else None
             if run is not None:
                 if run.get("head_sha") != source_commit or run.get("path", "").split("@")[0] != WORKFLOW:
@@ -266,18 +241,33 @@ class GitHub:
                         raise ValueError(f"ait 发布构建失败：{run.get('html_url')}。修复或重跑对应工作流后可恢复本编排。")
                     if not complete:
                         raise ValueError("工作流已成功，但 Release 附件尚不完整；核对 GitHub 状态后重试。")
-                    if installers_only:
-                        verify_remote_build_info(release, plan, source_commit, run)
                     return release, run
             time.sleep(interval)
         raise ValueError("等待 ait 发布构建超时；重新执行同一 run 命令继续检查已有标签和工作流。")
 
-    def publish(self, plan, release):
-        self.require_latest(plan["version"])
-        if release.get("draft"):
-            command(["gh", "release", "edit", plan["tag"], "--repo", REPOSITORY, "--draft=false", "--latest"])
+    def publish_beta(self, plan, release):
+        # A stable release resumed through run must never be demoted to prerelease.
+        was_draft = release.get("draft")
+        if was_draft:
+            command(["gh", "release", "edit", plan["tag"], "--repo", REPOSITORY,
+                     "--draft=false", "--prerelease", "--latest=false"])
         published = self.release(plan["tag"])
         if published is None or published.get("draft") or not published.get("published_at"):
+            raise ValueError("GitHub beta 尚未公开发布。")
+        if was_draft and not published.get("prerelease"):
+            raise ValueError("GitHub beta 必须标记为 prerelease。")
+        return published
+
+    def promote(self, plan, release):
+        self.require_latest(plan["version"])
+        if release.get("draft"):
+            raise ValueError("稳定推广要求已公开的 beta；请先执行 release run。")
+        command(["gh", "release", "edit", plan["tag"], "--repo", REPOSITORY,
+                 "--draft=false", "--prerelease=false", "--latest"])
+        published = self.release(plan["tag"])
+        latest = self.api("releases/latest")
+        if (published is None or published.get("draft") or published.get("prerelease")
+                or not published.get("published_at") or latest.get("tag_name") != plan["tag"]):
             raise ValueError("GitHub Release 尚未公开发布。")
         return published
 
@@ -314,7 +304,8 @@ def prepare_download_workspace(directory, state, plan, key, updater):
         status = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=normal"],
                                 cwd=directory, capture_output=True, check=True).stdout
         entries = [entry.decode() for entry in status.split(b"\0") if entry]
-        if any(entry[:2] != " M" or entry[3:] not in updater.FILES for entry in entries):
+        allowed = updater.files(directory) if hasattr(updater, "files") else updater.FILES
+        if any(entry[:2] != " M" or entry[3:] not in allowed for entry in entries):
             raise ValueError(f"{updater.WORKSPACE} 含已暂存或编排之外的改动，已停止后续写入。")
         return
     if git(directory, "branch", "--show-current") != updater.BRANCH:
@@ -336,43 +327,47 @@ def prepare_server_download(directory, state, plan):
 
 def summary(state):
     value = {key: item for key, item in state.items() if key not in ("website", "server_download")}
+    value.pop("continue_command", None)
+    value["awaiting_confirmation"] = False
     if state.get("awaiting_confirmation"):
-        value["continue_command"] = f"./scripts/release run {state['version']} --continue"
-        if state.get("rebuild"):
-            value["continue_command"] += f" --source-commit {state['source_commit']} --resume-rebuild"
-        if state.get("local_download_scope") == "dmg-linux-deb-checksums":
-            value["continue_command"] = None
-            value["continuation_note"] = "本轮只允许 DMG、Linux 安装包和 checksum；后续 COS 产物来源及下载范围尚待明确。"
+        value["legacy_state_note"] = "旧记录停在 Draft；新 run 会自动完成 beta 分发。稳定推广使用 promote。"
+    value["resume_command"] = f"./scripts/release run {state['version']} --required-assets"
+    value["promote_command"] = f"./scripts/release promote {state['version']}"
+    if state.get("rebuild"):
+        options = f" --source-commit {state['source_commit']} --resume-rebuild"
+        value["resume_command"] += options
+        value["promote_command"] += options
     for key in ("website", "server_download"):
         step = state.get(key, {})
         value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
                       "validated": step.get("validated", False),
-                      "delivery": "validated local changes" if step.get("validated") else "pending"}
-    value["server_download"]["production_deployment"] = "not-managed-by-orchestrator"
+                      "workflow": "stable",
+                      "delivery": "validated local changes" if step.get("validated") else "stable promotion only"}
+    value["server_download"]["production_deployment"] = "separate server release when needed"
     value["server_download"]["mode"] = state.get("server_download", {}).get("mode", "static-cos")
     if value["server_download"].get("validated") and value["server_download"]["mode"] == "manifest-api":
         value["server_download"]["delivery"] = "validated manifest-backed entry; version supplied by COS JSON"
-    if value.get("phase") == "complete" and not all(value[key]["validated"] for key in ("website", "server_download")):
-        value["phase"] = "download-links-pending"
     return value
 
 
-def execute(args, github=None):
-    plan = release_plan(args.version)
+def prepare_artifacts(args, github=None, *, promotion=False):
+    plan = release_plan(args.version, "stable" if promotion else "beta")
     directory = ROOT / "artifacts/releases" / plan["tag"]
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / "state.json"
+    if promotion and not state_path.exists():
+        raise ValueError("稳定推广要求已有发布记录；请先运行 release run 完成 beta 分发。")
     state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
-    complete_required = (getattr(args, "required_assets", False)
-                         or state.get("local_download_scope") == "desktop-cos-required")
-    installers_only = not complete_required and (getattr(args, "installers_only", False)
-                       or state.get("local_download_scope") == "dmg-linux-deb-checksums")
-    if installers_only:
-        state["local_download_scope"] = "dmg-linux-deb-checksums"
+    if getattr(args, "installers_only", False):
+        raise ValueError("beta 分发需要完整必需产物，使用 --required-assets。")
     if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
         raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
-    ait, web, server = (Path(plan[key]) for key in ("ait_directory", "website_directory", "server_directory"))
-    for name, repo in (("ait", ait), ("ait-web", web), ("ait-server", server)):
+    state["phase"] = "stable-preparing" if promotion else "beta-preparing"
+    if promotion:
+        state.setdefault("promotion", {})["status"] = "running"
+    save_state(directory, state)
+    ait = Path(plan["ait_directory"])
+    for name, repo in (("ait", ait),):
         if git(repo, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != REPOS[name]:
             raise ValueError(f"{name} 的工作目录或 origin 与约定不符。")
     if git(ait, "status", "--porcelain", "--untracked-files=normal"):
@@ -380,9 +375,8 @@ def execute(args, github=None):
     command(["gh", "auth", "status"])
     cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
     github = github or GitHub()
-    github.require_latest(plan["version"])
-    prepare_website(web, state, plan)
-    prepare_server_download(server, state, plan)
+    if promotion:
+        github.require_latest(plan["version"])
     git(ait, "fetch", "origin", "main")
     refs = git(ait, "ls-remote", "--tags", "origin", f"refs/tags/{plan['tag']}", f"refs/tags/{plan['tag']}^{{}}")
     tags = {line.split()[1]: line.split()[0] for line in refs.splitlines()}
@@ -407,6 +401,8 @@ def execute(args, github=None):
     write_json(state_path, state)
 
     if remote_commit is None:
+        if promotion:
+            raise ValueError("稳定推广不会创建标签或重新构建；请先完成 beta 分发。")
         print(f"推送 {plan['tag']}，触发 ait 发布构建：{source}", flush=True)
         git(ait, "push", "origin", f"{source}:refs/tags/{plan['tag']}")
 
@@ -416,36 +412,30 @@ def execute(args, github=None):
         print(f"ait 构建：{run['status']} {run.get('conclusion') or ''} {run['html_url']}", flush=True)
 
     release, run = github.wait_ready(plan, source, directory, args.wait_seconds, args.poll_seconds, progress,
-                                     installers_only=installers_only)
+                                     rebuild=rebuilt)
     if rebuilt and run.get("event") != "workflow_dispatch":
         raise ValueError("重建恢复只接受来源校验通过的手动 Release 构建。")
-    names = required_assets(plan) if complete_required else installer_assets(plan) if installers_only else release_assets(plan)
-    if installers_only:
-        verify_remote_build_info(release, plan, source, run)
+    names = required_assets(plan)
     fingerprint = asset_fingerprint(release, names)
     if state.get("assets") is not None and state["assets"] != fingerprint:
         previous = state["assets"]
-        if (complete_required and state.get("local_download_scope") == "dmg-linux-deb-checksums"
-                and set(previous) <= set(fingerprint)
+        if (set(previous) < set(fingerprint)
                 and all(fingerprint[name] == expected for name, expected in previous.items())):
             state["previous_installer_assets"] = previous
         else:
             raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
-    if complete_required:
-        state["local_download_scope"] = "desktop-cos-required"
-        state.pop("pending_cos_artifact_source", None)
+    state["local_download_scope"] = "desktop-cos-required"
+    state.pop("pending_cos_artifact_source", None)
     state.update(phase="github-draft" if release.get("draft") else "github-published",
                  release_url=release["html_url"], assets=fingerprint,
                  github_release={"draft": release.get("draft"), "published_at": release.get("published_at")})
     write_json(state_path, state)
 
-    print("仅下载并核对 DMG、Linux DEB 和 SHA256SUMS。" if installers_only else
-          "核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
-    verifier = verify_installers if installers_only else verify_download
+    print("核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
     try:
         if not all(re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or "") for item in fingerprint.values()):
             raise ValueError("附件缺少远端 SHA-256 digest，本次重新下载。")
-        digests = verifier(directory, plan, fingerprint, source)
+        digests = verify_download(directory, plan, fingerprint, source)
     except (OSError, ValueError):
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
             staging = Path(temporary)
@@ -463,7 +453,7 @@ def execute(args, github=None):
                     missing.append(name)
             if missing:
                 github.download(plan["tag"], missing, staging)
-            digests = verifier(staging, plan, fingerprint, source)
+            digests = verify_download(staging, plan, fingerprint, source)
             if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
                 raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
             for name in names:
@@ -475,117 +465,96 @@ def execute(args, github=None):
     state.update(phase="download-verified", sha256=digests[plan["asset"]], checksums=digests)
     write_json(state_path, state)
 
-    # Recheck the actual Draft state and assets before the pause or publication.
     ready = github.release(plan["tag"])
     if ready is None or asset_fingerprint(ready, names) != fingerprint:
-        raise ValueError("继续发布前 GitHub 附件发生变化，请核对 Release。")
-    state["github_release"] = {"draft": ready.get("draft"), "published_at": ready.get("published_at")}
-    if not (getattr(args, "continue_release", False) or state.get("continuation_authorized") is True):
-        state.update(phase="github-draft-ready" if ready.get("draft") else "github-published",
-                     awaiting_confirmation=True)
-        write_json(state_path, state)
-        report = summary(state)
-        write_json(directory / "report.json", report)
-        print("附件校验完成，等待继续；GitHub Release "
-              + ("保持 Draft。" if ready.get("draft") else "此前已公开。"), flush=True)
-        if report.get("continue_command"):
-            print(f"继续命令：{report['continue_command']}", flush=True)
-        else:
-            print(report["continuation_note"], flush=True)
-        return report
-
-    # Persist continuation so a failure later in this run can be retried normally.
-    state.update(continuation_authorized=True, awaiting_confirmation=False)
+        raise ValueError("发布前 GitHub 附件发生变化，请核对 Release。")
+    # Every checksum-listed official asset is checked, even when not downloaded.
+    sums = (directory / "SHA256SUMS").read_text()
+    remote_names = [line.split("  ", 1)[1] for line in sums.splitlines() if re.fullmatch(r"[0-9a-fA-F]{64}  .+", line)]
+    remote_names.append("SHA256SUMS")
+    remote = asset_fingerprint(ready, remote_names)
+    for name, item in remote.items():
+        expected = (hashlib.sha256((directory / name).read_bytes()).hexdigest() if name == "SHA256SUMS"
+                    else checksum_for(sums, name))
+        if (name not in names and not item.get("digest")) or (item.get("digest") and item["digest"] != "sha256:" + expected):
+            raise ValueError(f"远端附件摘要与 SHA256SUMS 不一致：{name}")
+    if state.get("remote_assets") is not None and state["remote_assets"] != remote:
+        raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
+    state["remote_assets"] = remote
+    state["awaiting_confirmation"] = False
+    state["github_release"] = {"draft": ready.get("draft"), "prerelease": ready.get("prerelease", False),
+                               "published_at": ready.get("published_at")}
     write_json(state_path, state)
-    print("Finalize GitHub Release：发布并核验正式版。", flush=True)
-    published = github.publish(plan, ready)
-    if asset_fingerprint(published, names) != fingerprint:
-        raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
-    state.update(phase="github-published", release_url=published["html_url"],
-                 github_release={"draft": published.get("draft"), "published_at": published.get("published_at")})
-    write_json(state_path, state)
+    return plan, directory, state, ready, github
 
-    if installers_only:
-        state.update(pending_cos_artifact_source=True,
-                     delivery_status="github-published-cos-pending")
-        write_json(state_path, state)
-        report = summary(state)
-        write_json(directory / "report.json", report)
-        print("GitHub Release 已公开；保留三文件下载范围，COS 所需其他产物的来源尚待明确。", flush=True)
-        return report
 
-    # Upload one object at a time so a same-name conflict stops before later assets.
-    print("上传 COS 并校验公开下载地址。", flush=True)
-    base = plan["cos_url"].rsplit("/", 1)[0] + "/"
-    urls = {name: base + name for name in mirrored_assets(plan)}
+def save_state(directory, state):
+    write_json(directory / "state.json", state)
+    write_json(directory / "report.json", summary(state))
+
+
+def mirror_assets(directory, state, plan):
     mirrors = {}
     for name in mirrored_assets(plan):
-        upload = cos_upload.upload_plan(directory / name, plan["version"], digests[name], version_directory=True)
-        if upload["url"] != urls[name]:
+        upload = cos_upload.upload_plan(directory / name, plan["version"], state["checksums"][name], version_directory=True)
+        if upload["url"] != plan["cos_url"].rsplit("/", 1)[0] + "/" + name:
             raise ValueError("COS 目标在运行期间发生变化。")
         mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload)
         mirrors[name] = {key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")}
-    state.update(phase="cos-verified", cos=mirrors[plan["asset"]],
+    state.update(cos=mirrors[plan["asset"]],
                  macos_cos={name: mirrors[name] for name in plan["macos_assets"]},
                  daemon_cos={name: mirrors[name] for name in plan["daemon_assets"]})
-    write_json(state_path, state)
+    save_state(directory, state)
 
-    print("全部安装文件公开验证通过，最后更新根目录 latest-macos.json。", flush=True)
-    github.require_latest(plan["version"])
-    state["macos_manifest"] = macos_manifest.publish(directory, plan["version"], ROOT / ".env.cos")
-    state["phase"] = "manifest-verified"
-    write_json(state_path, state)
 
-    github.require_latest(plan["version"])
-    prepare_website(web, state, plan)
-    prepare_server_download(server, state, plan)
-    state["website"]["validated"] = False
-    state["server_download"]["validated"] = False
-    write_json(state_path, state)  # Persist the complete patch before its first file is written.
-    website.apply(web, state["website"]["files"])
-    state["phase"] = "website-updated"
-    write_json(state_path, state)
-    for arguments in (["npm", "ci"], ["npm", "run", "check"], ["npm", "run", "build"], ["npm", "run", "verify"]):
-        command(arguments, cwd=web, capture=False)
-    website.verify_build(web, plan["version"], plan["cos_url"])
-    state["website"]["validated"] = True
-    state["phase"] = "website-validated"
-    write_json(state_path, state)
-
-    print("核对 ait-server 登录页下载与版本入口，并验证构建。", flush=True)
-    server_download.apply(server, state["server_download"]["files"])
-    state["phase"] = "server-download-updated"
-    write_json(state_path, state)
-    for arguments in server_download.CHECKS:
-        command(arguments, cwd=server / "web", capture=False)
-    server_download.verify_build(server, plan["version"], plan["cos_url"])
-    state["server_download"]["validated"] = True
-    state["phase"] = "complete"
-    write_json(state_path, state)
-    write_json(directory / "report.json", summary(state))
+def execute(args, github=None):
+    if getattr(args, "continue_release", False):
+        raise ValueError("--continue 已移除；常规 run 自动分发 beta，稳定版使用 release promote。")
+    plan, directory, state, ready, github = prepare_artifacts(args, github)
+    print("自动公开 GitHub beta（prerelease，保留 Latest）。", flush=True)
+    published = github.publish_beta(plan, ready)
+    if asset_fingerprint(published, state["remote_assets"]) != state["remote_assets"]:
+        raise ValueError("发布期间 GitHub 附件发生变化，请核对 Release。")
+    state.update(phase="beta-github-published", release_url=published["html_url"],
+                 github_release={"draft": published.get("draft"), "prerelease": published.get("prerelease", False),
+                                 "published_at": published.get("published_at")})
+    save_state(directory, state)
+    mirror_assets(directory, state, plan)
+    state["phase"] = "beta-cos-verified"
+    save_state(directory, state)
+    manifest = macos_manifest.publish(directory, plan["version"], ROOT / ".env.cos", channel="beta")
+    state["beta_delivery"] = {"status": "published-and-verified", "manifest": manifest,
+                               "github_public": True, "stable_entries": "unchanged"}
+    state["phase"] = "beta-complete"
+    # Previous stable continuation authorization must never change the run workflow.
+    state.pop("continuation_authorized", None)
+    save_state(directory, state)
     return summary(state)
+
+
+def promote(args, github=None):
+    import stable_promotion
+    return stable_promotion.execute(args, github)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("plan", "run", "status"):
+    for name in ("plan", "run", "promote", "status"):
         child = commands.add_parser(name)
         child.add_argument("version", help="明确的正式版本号，例如 0.2.0")
-        if name == "run":
+        if name == "plan":
+            child.add_argument("--workflow", choices=("beta", "stable"), default="beta")
+        if name in ("run", "promote"):
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
-            child.add_argument("--continue", dest="continue_release", action="store_true",
-                               help="继续执行 finalize GitHub Release、COS 和下载入口更新；默认在 Draft 校验完成后暂停")
             child.add_argument("--resume-rebuild", action="store_true",
-                               help="恢复已有同版本重建；必须显式指定源 SHA，状态需记录原标签 commit，默认保持 Draft 暂停")
-            child.add_argument("--installers-only", action="store_true",
-                               help="简化验证：仅下载 DMG、Linux DEB 和 SHA256SUMS；继续时只公开 GitHub，不扩大下载")
-            child.add_argument("--required-assets", action="store_true",
+                               help="恢复已有同版本重建；显式指定源 SHA，保留原标签")
+            child.add_argument("--required-assets", action="store_true", default=True,
                                help="下载桌面/COS 必需产物及 Linux DEB，复用已校验缓存；不下载 Windows 或其他 Linux 格式")
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
-    plan = release_plan(args.version)
+    plan = release_plan(args.version, getattr(args, "workflow", "stable" if args.action == "promote" else "beta"))
     if args.action == "plan":
         result = {"status": "plan-only", **plan}
     elif args.action == "status":
@@ -601,7 +570,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError("此工作区已有发布编排运行，请等待该进程完成。") from None
-            result = execute(args)
+            result = promote(args) if args.action == "promote" else execute(args)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

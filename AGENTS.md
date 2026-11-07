@@ -2,7 +2,9 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-发布 ait 正式桌面版本、同步 COS 镜像或下载入口，或恢复上述链路时，读取 [Ait 发布编排](docs/ait-release.md)，使用 `./scripts/release plan|run|status <version>`；准备 Draft 时使用 `--required-assets`，按文档下载本次桌面/COS 必需产物、一种 Linux 安装包及校验元数据，不下载 Windows 或多余 Linux 格式。默认 `run` 在 GitHub Release 为 Draft 且附件校验完成后暂停；用户明确继续后，执行 `run <version> --continue`，复用已校验产物，依次 finalize GitHub Release → 上传并验证 COS 版本目录 → 最后发布并验证 `latest-macos.json` → 更新并验证 ait-web → 更新并验证 ait-server 登录页下载入口。每次桌面 release 都核对这两个仓库的入口；官网与服务端生产部署状态分别报告。
+开始 release、恢复构建或分发 beta 时，读取 [Ait 发布编排](docs/ait-release.md)，执行 `./scripts/release plan|run|status <version>`。常规 `run` 自动完成源码校验、构建与附件校验 → GitHub 公开 Prerelease（保留 Latest）→ 上传并验证 COS 六个版本文件 → 只更新并验证 `channels.beta`；Draft 是中间状态，校验成功后直接分发，不设 Draft ready 人工暂停。使用 `--required-assets` 下载桌面/COS 必需文件、一种 Linux 安装包和校验元数据，复用有效缓存；Windows 和额外 Linux 格式仅远端核验。
+
+用户明确要求稳定版推广时，另读 [稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。该流程复用同批 beta 产物，负责 GitHub 正式版/Latest、COS 稳定清单与手动下载入口、官网 PR/Pages 部署，以及服务端生产入口验证。常规 release 仅操作 ait 与 COS beta；稳定清单、官网和服务端的写入与上线均属于 promote。旧 `--continue` 已移除，历史继续授权不再触发稳定推广。稳定流程分别报告官网、服务端和异步 AUR 状态，仅在线验证成功后标记对应入口上线。
 
 ## 仓库与目录
 
@@ -19,16 +21,16 @@
 
 ## 开始一次 release
 
-默认发布范围为 ait 桌面、COS、ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
+常规发布范围为 ait 桌面、GitHub Prerelease 和 COS beta；稳定版推广另包含 ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
 
 1. 明确本次组件、版本和发布范围。ait 与 ait-server 版本独立；以实际远端、标签和发布记录确定版本。每次准备 ait 版本（包括仅桌面发布）均按 [发布编排的源码准备](docs/ait-release.md#准备发布源码) 同步已提交的 iOS 原生元数据和本地 Pod 锁文件，校验通过后再打标签；移动端构建与提交仍以本次明确授权为准。
-2. 对涉及的每个仓库检查 `git status --short --branch` 和 `git remote -v`，核对上表目录与远端。保留已有未提交改动，获取远端状态后确定源 commit。默认分支从远端确认；当前 ait、ait-web 为 `main`，ait-server 为 `master`。
+2. 常规 release 检查 ait，稳定推广再检查 ait-web 与 ait-server。对涉及的每个仓库检查 `git status --short --branch` 和 `git remote -v`，核对上表目录与远端。保留已有未提交改动，获取远端状态后确定源 commit。默认分支从远端确认；当前 ait、ait-web 为 `main`，ait-server 为 `master`。
 3. 读取组件自己的发布入口，以该仓库当前流程和验证要求执行：
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
-4. 先完成并验证发布产物，再上传 COS；公开下载检查成功后，使用上传命令输出的 URL 同步 ait-web 与 ait-server 登录页的 URL 和显示版本。跨仓库改动分别检查 diff、验证、提交并合入各自默认分支。
-5. 交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
+4. 先验证产物和 GitHub 来源，再公开 Prerelease、上传 COS 并最后更新 beta 清单。稳定推广时使用已验证的同批产物更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
+5. 常规 release 交付 beta 版本、源码、GitHub/COS 地址和摘要，标明稳定入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
 
 ## 平台访问
 
@@ -43,15 +45,15 @@
 
 - ait-web 的 `src/lib/site.ts`：`product.macDmgMirror.url` 与 `version`。
 - ait-web 的 `src/pages/[lang]/download.astro`：macOS 主下载按钮使用 `product.macDmgMirror.url`。
-- ait-web 的 `content/docs/zh/platforms.md` 与 `content/docs/en/platforms.md`。
+- ait-web 的所有现有语言 `content/docs/<lang>/platforms.md`（目前 zh、en、ja），以及引用当前版本的 `quick-start.md` 与内容来源记录。
 - ait-server 的 `web/src/views/LoginView.vue`：动态入口使用 `/v1/downloads/macos` 和 `/v1/downloads/macos/latest`，版本随根 COS JSON 更新；每次验证源码、登录页测试及 bundle 中的两个接口。旧静态入口仍同步 DMG URL 与可见版本。
 
-独立 daemon 归档 `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz` 与 DMG 同批上传 COS。其下载入口为 ait-web 的 `content/docs/zh/daemon.md` 与 `content/docs/en/daemon.md`：表格中的 GitHub 与 COS 链接、`VERSION=` 和 `v<version>` 标签一起同步；该文档的版本独立于 DMG 入口记录。
+独立 daemon 归档 `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz` 与 DMG 同批上传 COS。稳定推广时同步 ait-web 的所有 `content/docs/<lang>/daemon.md`：表格中的 GitHub 与 COS 链接、`VERSION=` 和当前 `v<version>` 标签一起更新，保留历史迁移说明链接；该文档的版本独立于 DMG 入口记录。
 
 在以上仓库搜索本次旧文件名，确认相关入口都已处理。服务端内的 `web/` 是 ait-server 前端，官网项目使用配置中的 ait-web 工作区。
 
 ## COS 上传约定
 
-正式编排将 DMG、ZIP、生成的 blockmap 与独立 daemon 上传到 `v<version>/`，文件名与 GitHub Release 一致；保留旧版本目录。所有文件公开下载验证成功后，最后更新桶根目录 `latest-macos.json`。清单由真实 `latest-mac.yml` 生成，保留摘要、大小和日期，将更新资源路径改为 `files/v<version>/<filename>`；详见 [macOS 更新清单](docs/macos-updates.md)。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --version-directory --dry-run` 可离线预览。
+常规 beta 编排将 DMG、ZIP、生成的 blockmap 与独立 daemon 上传到 `v<version>/`，文件名与 GitHub Release 一致；保留旧版本目录。所有文件公开下载验证成功后，最后更新桶根目录 `latest-macos.json` 中的 beta 通道；顶层稳定版本、手动 DMG 地址和 latest 通道保持原值。promote 才更新稳定入口。清单由真实 `latest-mac.yml` 生成，保留摘要、大小和日期，将更新资源路径改为 `files/v<version>/<filename>`；详见 [macOS 更新清单](docs/macos-updates.md)。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --version-directory --dry-run` 可离线预览。
 
 版本目录文件同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。

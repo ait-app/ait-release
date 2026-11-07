@@ -66,12 +66,26 @@ def plans(directory, version):
     return result
 
 
-def build(directory, version, verified, previous=None):
+def beta_version(version):
+    match = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d*))?", str(version))
+    if not match:
+        raise ValueError("原 COS beta 通道版本无效。")
+    return (*map(int, match.group(1, 2, 3)), 0 if match[4] else 1, int(match[4] or 0))
+
+
+def build(directory, version, verified, previous=None, *, channel="latest"):
+    if channel not in ("latest", "beta"):
+        raise ValueError("macOS 更新通道必须为 latest 或 beta。")
     stable(version)
     previous = copy.deepcopy(previous) if previous is not None else {}
     if not isinstance(previous, dict):
         raise ValueError("现有 COS 清单不是 JSON 对象。")
-    if previous and stable(previous.get("version")) > stable(version):
+    if channel == "beta":
+        stable(previous.get("version"))
+        macos = previous.get("macos")
+        if not isinstance(macos, dict) or not all(macos.get(key) for key in ("cos_url", "github_url")):
+            raise ValueError("发布 beta 前必须已有稳定版下载入口。")
+    elif previous and stable(previous.get("version")) > stable(version):
         raise ValueError("COS 清单已指向更高版本，保留现有清单。")
     info = read_updater(directory / "latest-mac.yml")
     if info.get("version") != version or not isinstance(info.get("files"), list) or not info["files"]:
@@ -106,18 +120,22 @@ def build(directory, version, verified, previous=None):
         raise ValueError("builder 顶层 sha512 不匹配。")
     info.update(path=f"files/v{version}/{primary}", sha512=primary_info["sha512"])
     channels = previous.setdefault("channels", {})
-    if not isinstance(channels, dict) or not isinstance(channels.get("latest", {}), dict):
+    if (not isinstance(channels, dict) or not isinstance(channels.get("latest", {}), dict)
+            or not isinstance(channels.get(channel, {}), dict)):
         raise ValueError("原 COS channels 结构无效。")
-    if "version" in channels.get("latest", {}) and stable(channels["latest"]["version"]) > stable(version):
-        raise ValueError("COS latest 通道已指向更高版本，保留现有清单。")
-    channels["latest"] = {**channels.get("latest", {}), **info}
-    dmg = f"Ait-{version}-macos-arm64.dmg"
-    if not isinstance(previous.get("macos", {}), dict):
-        raise ValueError("原 COS macos 结构无效。")
-    previous.update(version=version, macos={
-        **previous.get("macos", {}), "cos_url": verified[dmg]["url"],
-        "github_url": f"https://github.com/ait-app/ait/releases/download/v{version}/{dmg}",
-    })
+    current = channels.get(channel, {})
+    version_key = beta_version if channel == "beta" else stable
+    if "version" in current and version_key(current["version"]) > version_key(version):
+        raise ValueError(f"COS {channel} 通道已指向更高版本，保留现有清单。")
+    channels[channel] = {**current, **info}
+    if channel == "latest":
+        dmg = f"Ait-{version}-macos-arm64.dmg"
+        if not isinstance(previous.get("macos", {}), dict):
+            raise ValueError("原 COS macos 结构无效。")
+        previous.update(version=version, macos={
+            **previous.get("macos", {}), "cos_url": verified[dmg]["url"],
+            "github_url": f"https://github.com/ait-app/ait/releases/download/v{version}/{dmg}",
+        })
     body = (json.dumps(previous, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
     if len(body) > LIMIT:
         raise ValueError("生成的 COS 清单超过服务端 16 KiB 限制。")
@@ -154,7 +172,9 @@ def check_public(url, body):
             raise ValueError("COS 清单缺少 Cache-Control: no-cache。")
 
 
-def publish(directory, version, env_file):
+def publish(directory, version, env_file, *, channel="latest"):
+    if channel not in ("latest", "beta"):
+        raise ValueError("macOS 更新通道必须为 latest 或 beta。")
     config = cos.target()
     if config["key_prefix"]:
         raise ValueError("服务端固定 files/v<version>/ 路由要求 COS key_prefix 为空。")
@@ -172,12 +192,14 @@ def publish(directory, version, env_file):
         with lock_path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             previous = read_current(client, CosServiceError, config["bucket"])
-            body = build(directory, version, verified, previous)
+            body = build(directory, version, verified, previous, channel=channel)
             (directory / KEY).write_bytes(body)
             digest = hashlib.sha256(body).hexdigest()
+            stable_version = json.loads(body)["version"]
             client.put_object(Bucket=config["bucket"], Key=KEY, Body=body, EnableMD5=True,
                               ACL="public-read", ContentType="application/json", CacheControl="no-cache",
-                              Metadata={"x-cos-meta-sha256": digest, "x-cos-meta-release-version": version})
+                              Metadata={"x-cos-meta-sha256": digest, "x-cos-meta-release-version": stable_version,
+                                        "x-cos-meta-update-channel": channel, "x-cos-meta-channel-version": version})
             url = f"https://{config['bucket']}.cos.{config['region']}.myqcloud.com/{KEY}"
             cos.require_same_object(client.head_object(Bucket=config["bucket"], Key=KEY), {"size": len(body), "sha256": digest})
             check_public(url, body)
@@ -185,4 +207,5 @@ def publish(directory, version, env_file):
         raise ValueError(f"COS 清单请求失败：HTTP {error.get_status_code()}，{error.get_error_code()}，request_id={error.get_request_id()}。") from None
     except (CosClientError, RequestException):
         raise ValueError("COS 清单请求失败，请检查网络与凭据后重试。") from None
-    return {"status": "published-and-verified", "url": url, "sha256": digest, "size": len(body), "version": version}
+    return {"status": "published-and-verified", "url": url, "sha256": digest, "size": len(body),
+            "version": version, "channel": channel, "stable_version": stable_version}

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_orchestrator as release
 import server_download
 import website_release as website
+import release_delivery
 
 SHA = "a" * 40
 MIRROR = "https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com"
@@ -71,17 +72,25 @@ class FakeGitHub:
     def require_latest(self, version):
         pass
 
-    def wait_ready(self, plan, source, directory, timeout, interval, progress, installers_only=False):
+    def wait_ready(self, plan, source, directory, timeout, interval, progress, *, rebuild=False):
         run = {"id": 123, "status": "completed", "conclusion": "success", "html_url": self.info["workflowRunUrl"],
                "event": self.event, "head_sha": SHA}
         progress(run)
         return self.value, run
 
-    def publish(self, plan, value):
+    def publish_beta(self, plan, value):
         if value["draft"]:
-            self.events.append("publish")
+            self.events.append("beta-publish")
             self.value["draft"] = False
+            self.value["prerelease"] = True
             self.value["published_at"] = "2026-10-18T00:00:00Z"
+        return self.value
+
+    def promote(self, plan, value):
+        if value['draft']:
+            raise ValueError('先执行 beta')
+        self.events.append('promote')
+        self.value['prerelease'] = False
         return self.value
 
     def download(self, tag, names, directory):
@@ -122,7 +131,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.plan = release.release_plan("0.2.0")
         self.github = FakeGitHub(self.plan, self.events)
         self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1,
-                                    continue_release=True)
+                                    continue_release=False)
         self.tag_exists = False
         self.tag_commit = SHA
         self.fail_cos = False
@@ -187,21 +196,31 @@ class ReleaseFlowTests(unittest.TestCase):
             raise ValueError("injected COS public verification failure")
         return {"status": "uploaded", **plan}
 
-    def manifest(self, directory, version, env_file):
-        self.events.append("manifest")
+    def manifest(self, directory, version, env_file, *, channel="latest"):
+        self.events.append("manifest:" + channel)
         if self.fail_manifest:
             raise ValueError("injected manifest failure")
-        return {"status": "published-and-verified", "version": version}
+        return {"status": "published-and-verified", "version": version, "channel": channel}
 
-    def execute(self, source_error=None):
+    def deliver_website(self, *args):
+        self.events.append('website-deploy')
+        return {'verified': True}
+
+    def deliver_server(self, *args):
+        self.events.append('server-online')
+        return {'verified': True}
+
+    def execute(self, source_error=None, *, promote=False):
         with patch.object(release, "git", side_effect=self.git), \
              patch.object(release, "command", side_effect=self.command), \
              patch.object(release, "verify_source", side_effect=source_error), \
              patch.object(release, "prepare_website", side_effect=self.prepare), \
              patch.object(release.cos_upload, "remote_operation", side_effect=self.cos), \
              patch.object(release.macos_manifest, "publish", side_effect=self.manifest), \
+             patch.object(release_delivery, "publish_website", side_effect=self.deliver_website), \
+             patch.object(release_delivery, "verify_server", side_effect=self.deliver_server), \
              contextlib.redirect_stdout(io.StringIO()):
-            return release.execute(self.args, self.github)
+            return release.promote(self.args, self.github) if promote else release.execute(self.args, self.github)
 
     def test_invalid_ios_source_stops_before_tag_publish_and_download(self):
         with self.assertRaisesRegex(ValueError, "iOS 版本"):
@@ -211,97 +230,6 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertTrue(self.github.value["draft"])
         self.assertFalse(self.tag_exists)
 
-    def test_default_run_pauses_with_verified_draft_and_unchanged_downloads(self):
-        del self.args.continue_release
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-draft-ready")
-        self.assertTrue(result["awaiting_confirmation"])
-        self.assertTrue(result["github_release"]["draft"])
-        self.assertIsNone(result["github_release"]["published_at"])
-        self.assertEqual(result["continue_command"], "./scripts/release run 0.2.0 --continue")
-        self.assertEqual(set(result["checksums"]), set(release.mirrored_assets(self.plan)))
-        self.assertEqual(self.events, ["push-tag", "download"])
-        self.assertEqual(self.uploads, [])
-        for name, content in self.original.items():
-            self.assertEqual((self.web / name).read_text(), content)
-        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
-        directory = self.root / "artifacts/releases/v0.2.0"
-        self.assertEqual(json.loads((directory / "report.json").read_text()), result)
-        self.assertEqual(release.summary(json.loads((directory / "state.json").read_text())), result)
-        self.assertEqual(self.execute()["phase"], "github-draft-ready")
-        self.assertTrue(self.github.value["draft"])
-        self.assertEqual(self.events, ["push-tag", "download"])
-
-    def test_continue_finalizes_verified_draft_then_runs_remaining_steps(self):
-        self.args.continue_release = False
-        self.execute()
-        self.args.continue_release = True
-        result = self.execute()
-        self.assertEqual(result["phase"], "complete")
-        self.assertFalse(result["github_release"]["draft"])
-        self.assertFalse(result["awaiting_confirmation"])
-        self.assertNotIn("continue_command", result)
-        self.assertEqual(self.events.count("push-tag"), 1)
-        self.assertEqual(self.events.count("download"), 1)
-        self.assertEqual(self.events.count("publish"), 1)
-        self.assertLess(self.events.index("download"), self.events.index("publish"))
-        self.assertLess(self.events.index("publish"), self.events.index("cos"))
-
-    def test_replaced_draft_assets_block_continuation_before_publication(self):
-        self.args.continue_release = False
-        self.execute()
-        self.github.value["assets"][0]["id"] = 999
-        self.args.continue_release = True
-        with self.assertRaisesRegex(ValueError, "附件已被替换"):
-            self.execute()
-        self.assertTrue(self.github.value["draft"])
-        self.assertNotIn("publish", self.events)
-        self.assertEqual(self.uploads, [])
-
-    def test_published_release_is_reported_truthfully_when_waiting_to_continue(self):
-        self.args.continue_release = False
-        self.github.value.update(draft=False, published_at="2026-10-18T00:00:00Z")
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-published")
-        self.assertFalse(result["github_release"]["draft"])
-        self.assertTrue(result["awaiting_confirmation"])
-        self.assertEqual(self.uploads, [])
-        self.args.continue_release = True
-        self.assertEqual(self.execute()["phase"], "complete")
-        self.assertNotIn("publish", self.events)
-
-    def test_full_flow_verifies_then_publishes_then_mirrors_then_updates(self):
-        self.assertEqual(self.plan["ait_directory"], str(self.ait))
-        self.assertEqual(self.plan["website_directory"], str(self.web))
-        self.assertEqual(self.plan["server_directory"], str(self.server))
-        self.assertIn("update-and-verify-ait-server-download", self.plan["steps"])
-        result = self.execute()
-        self.assertEqual(result["phase"], "complete")
-        self.assertLess(self.events.index("download"), self.events.index("publish"))
-        self.assertLess(self.events.index("publish"), self.events.index("cos"))
-        self.assertLess(self.events.index("cos"), self.events.index("npm ci"))
-        self.assertIn('href={product.macDmgMirror.url}', (self.web / website.PAGE).read_text())
-        self.assertIn('class="button button-dark" href={product.latestRelease}', (self.web / website.PAGE).read_text())
-        for name in (website.SITE, *website.DOCS):
-            self.assertIn(self.plan["cos_url"], (self.web / name).read_text())
-        self.assertEqual(self.uploads, list(release.mirrored_assets(self.plan)))
-        self.assertLess(max(i for i, event in enumerate(self.events) if event == "cos"), self.events.index("manifest"))
-        self.assertLess(self.events.index("manifest"), self.events.index("npm ci"))
-        self.assertEqual(result["daemon_cos"], {name: {"status": "uploaded", "url": url, "key": "v0.2.0/" + name,
-                                                       "sha256": result["checksums"][name], "size": len(self.github.payloads[name])}
-                                                for name, url in self.plan["daemon_cos_urls"].items()})
-        for name in website.DAEMON_DOCS:
-            text = (self.web / name).read_text()
-            self.assertIn("VERSION=0.2.0\n", text)
-            self.assertNotIn("0.1.8", text)
-            for link in website.daemon_links("0.2.0", self.plan["cos_url"]):
-                self.assertIn(link, text)
-        self.assertTrue(result["website"]["validated"])
-        self.assertTrue(result["server_download"]["validated"])
-        self.assertEqual(result["server_download"]["production_deployment"], "not-managed-by-orchestrator")
-        self.assertLess(self.events.index("npm run verify"), self.events.index("server: npm ci"))
-        self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
-        self.assertIn("v0.2.0 ·", (self.server / server_download.LOGIN).read_text())
 
     def prepare_rebuild(self):
         self.tag_exists = True
@@ -317,20 +245,6 @@ class ReleaseFlowTests(unittest.TestCase):
         release.write_json(directory / "state.json", state)
         return directory / "state.json"
 
-    def test_published_rebuild_resumes_without_retagging_or_republishing(self):
-        self.prepare_rebuild()
-        self.assertEqual(self.execute()["phase"], "complete")
-        self.assertNotIn("push-tag", self.events)
-        self.assertNotIn("publish", self.events)
-        self.assertEqual(len(self.uploads), 6)
-
-    def test_rebuild_continuation_command_keeps_source_and_rebuild_option(self):
-        self.prepare_rebuild()
-        self.args.continue_release = False
-        result = self.execute()
-        self.assertEqual(result["continue_command"],
-                         f"./scripts/release run 0.2.0 --continue --source-commit {SHA} --resume-rebuild")
-        self.assertEqual(self.uploads, [])
 
     def test_rebuild_requires_explicit_opt_in(self):
         self.prepare_rebuild()
@@ -339,12 +253,14 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertEqual(self.uploads, [])
 
+
     def test_rebuild_requires_explicit_source(self):
         self.prepare_rebuild()
         self.args.source_commit = None
         with self.assertRaisesRegex(ValueError, "远端标签"):
             self.execute()
         self.assertEqual(self.uploads, [])
+
 
     def test_rebuild_requires_recorded_original_tag(self):
         path = self.prepare_rebuild()
@@ -355,6 +271,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertEqual(self.uploads, [])
 
+
     def test_rebuild_requires_recorded_rebuild_decision(self):
         path = self.prepare_rebuild()
         state = json.loads(path.read_text())
@@ -364,6 +281,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertEqual(self.uploads, [])
 
+
     def test_rebuild_option_cannot_create_a_tag(self):
         self.args.resume_rebuild = True
         with self.assertRaisesRegex(ValueError, "不会创建或移动标签"):
@@ -371,128 +289,6 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertNotIn("push-tag", self.events)
         self.assertEqual(self.uploads, [])
 
-    def test_draft_rebuild_pauses_without_retagging_or_publishing(self):
-        self.prepare_rebuild()
-        self.github.value.update(draft=True, published_at=None)
-        self.args.continue_release = False
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-draft-ready")
-        self.assertTrue(result["awaiting_confirmation"])
-        self.assertTrue(result["github_release"]["draft"])
-        self.assertEqual(result["continue_command"],
-                         f"./scripts/release run 0.2.0 --continue --source-commit {SHA} --resume-rebuild")
-        self.assertEqual(self.events, ["download"])
-        self.assertEqual(self.uploads, [])
-        for name, content in self.original.items():
-            self.assertEqual((self.web / name).read_text(), content)
-        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
-
-    def test_installers_only_downloads_three_files_and_preserves_draft(self):
-        self.prepare_rebuild()
-        self.github.value.update(draft=True, published_at=None)
-        self.args.continue_release = False
-        self.args.installers_only = True
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-draft-ready")
-        self.assertTrue(result["github_release"]["draft"])
-        directory = self.root / "artifacts/releases" / self.plan["tag"]
-        downloaded = {p.name for p in directory.iterdir() if p.name not in {"state.json", "report.json"}}
-        self.assertEqual(downloaded, set(release.installer_assets(self.plan)))
-        self.assertEqual(set(result["checksums"]), set(release.installer_assets(self.plan)) - {"SHA256SUMS"})
-        self.assertEqual(self.events, ["download"])
-        self.assertEqual(self.uploads, [])
-
-    def test_installers_only_rejects_inconsistent_remote_build_source(self):
-        self.args.continue_release = False
-        self.args.installers_only = True
-        for asset in self.github.value["assets"]:
-            if asset["name"] == "BUILD-INFO.json":
-                asset["digest"] = "sha256:" + "b" * 64
-        with self.assertRaisesRegex(ValueError, "BUILD-INFO"):
-            self.execute()
-        self.assertNotIn("download", self.events)
-        self.assertNotIn("publish", self.events)
-        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
-        self.assertEqual(state["local_download_scope"], "dmg-linux-deb-checksums")
-
-    def test_installers_only_scope_persists_and_limits_continuation_to_github(self):
-        self.args.continue_release = False
-        self.args.installers_only = True
-        self.execute()
-        self.args.installers_only = False
-        result = self.execute()
-        self.assertEqual(self.events.count("download"), 1)
-        self.assertIsNone(result["continue_command"])
-        self.assertIn("下载范围", result["continuation_note"])
-        self.args.continue_release = True
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-published")
-        self.assertTrue(result["pending_cos_artifact_source"])
-        self.assertFalse(result["github_release"]["draft"])
-        self.assertEqual(self.events.count("download"), 1)
-        self.assertEqual(self.events.count("publish"), 1)
-        self.assertEqual(self.uploads, [])
-
-    def test_installers_only_continuation_never_uploads_incomplete_mirror(self):
-        self.args.installers_only = True
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-published")
-        self.assertEqual(self.events, ["push-tag", "download", "publish"])
-        self.assertEqual(self.uploads, [])
-        for name, content in self.original.items():
-            self.assertEqual((self.web / name).read_text(), content)
-        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
-
-    def test_required_assets_draft_prepares_cos_and_linux_without_windows(self):
-        self.args.required_assets = True
-        self.args.continue_release = False
-        result = self.execute()
-        self.assertEqual(result["phase"], "github-draft-ready")
-        self.assertEqual(result["local_download_scope"], "desktop-cos-required")
-        directory = self.root / "artifacts/releases" / self.plan["tag"]
-        files = {p.name for p in directory.iterdir()} - {"state.json", "report.json"}
-        self.assertEqual(files, set(release.required_assets(self.plan)))
-        self.assertEqual(len(files), 10)
-        self.assertFalse(any("windows" in name for name in files))
-        self.assertEqual(self.uploads, [])
-
-    def test_authorized_required_scope_downloads_only_missing_files(self):
-        self.args.installers_only = True
-        self.args.continue_release = False
-        self.execute()
-        self.args.required_assets = True
-        with patch.object(self.github, "download", wraps=self.github.download) as download:
-            result = self.execute()
-        self.assertEqual(result["phase"], "github-draft-ready")
-        self.assertEqual(set(download.call_args.args[1]),
-                         set(release.required_assets(self.plan)) - set(release.installer_assets(self.plan)))
-        self.assertEqual(len(download.call_args.args[1]), 7)
-        self.args.continue_release = True
-        self.assertEqual(self.execute()["phase"], "complete")
-        self.assertEqual(len(self.uploads), 6)
-
-    def test_required_scope_expansion_rejects_changed_previous_installer(self):
-        self.args.installers_only = True
-        self.args.continue_release = False
-        self.execute()
-        self.args.required_assets = True
-        next(a for a in self.github.value["assets"] if a["name"] == self.plan["asset"])["id"] = 999
-        with self.assertRaisesRegex(ValueError, "附件已被替换"):
-            self.execute()
-        self.assertNotIn("publish", self.events)
-        self.assertEqual(self.uploads, [])
-
-    def test_draft_rebuild_continues_after_explicit_confirmation(self):
-        self.prepare_rebuild()
-        self.github.value.update(draft=True, published_at=None)
-        self.args.continue_release = False
-        self.execute()
-        self.args.continue_release = True
-        self.assertEqual(self.execute()["phase"], "complete")
-        self.assertNotIn("push-tag", self.events)
-        self.assertEqual(self.events.count("publish"), 1)
-        self.assertLess(self.events.index("publish"), self.events.index("cos"))
-        self.assertEqual(len(self.uploads), 6)
 
     def test_corrupt_draft_rebuild_stops_before_publication(self):
         self.prepare_rebuild()
@@ -502,8 +298,9 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertTrue(self.github.value["draft"])
         self.assertNotIn("push-tag", self.events)
-        self.assertNotIn("publish", self.events)
+        self.assertNotIn("beta-publish", self.events)
         self.assertEqual(self.uploads, [])
+
 
     def test_rebuild_rejects_non_manual_workflow(self):
         self.prepare_rebuild()
@@ -511,6 +308,7 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "手动"):
             self.execute()
         self.assertEqual(self.uploads, [])
+
 
     def test_cos_failure_preserves_website_and_resume_reuses_tag_and_release(self):
         self.fail_cos = True
@@ -521,26 +319,29 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_cos = False
         self.args.continue_release = False
-        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.execute()["phase"], "beta-complete")
         self.assertEqual(self.events.count("push-tag"), 1)
-        self.assertEqual(self.events.count("publish"), 1)
+        self.assertEqual(self.events.count("beta-publish"), 1)
+
 
     def test_corrupt_daemon_archive_never_reaches_cos_or_website(self):
         self.github.corrupt = "daemon-linux-x64.tar.gz"
         with self.assertRaisesRegex(ValueError, "SHA-256.*daemon-linux-x64"):
             self.execute()
-        self.assertNotIn("publish", self.events)
+        self.assertNotIn("beta-publish", self.events)
         self.assertTrue(self.github.value["draft"])
         self.assertNotIn("cos", self.events)
         self.assertEqual((self.web / website.DAEMON_DOCS[0]).read_text(), self.original[website.DAEMON_DOCS[0]])
+
 
     def test_resume_rechecks_valid_cached_bytes_without_downloading_again(self):
         self.fail_cos = True
         with self.assertRaises(ValueError):
             self.execute()
         self.fail_cos = False
-        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.execute()["phase"], "beta-complete")
         self.assertEqual(self.events.count("download"), 1)
+
 
     def test_corrupt_cached_zip_is_downloaded_again_before_cos_upload(self):
         self.fail_cos = True
@@ -550,9 +351,10 @@ class ReleaseFlowTests(unittest.TestCase):
         path = self.root / "artifacts/releases" / self.plan["tag"] / name
         path.write_bytes(b"corrupt cached archive")
         self.fail_cos = False
-        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.execute()["phase"], "beta-complete")
         self.assertEqual(self.events.count("download"), 2)
         self.assertEqual(path.read_bytes(), self.github.payloads[name])
+
 
     def test_missing_remote_digest_forces_a_fresh_download_on_resume(self):
         for asset in self.github.value["assets"]:
@@ -561,8 +363,9 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.execute()
         self.fail_cos = False
-        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.execute()["phase"], "beta-complete")
         self.assertEqual(self.events.count("download"), 2)
+
 
     def test_daemon_cos_conflict_stops_before_website_and_later_archives(self):
         def cos(args, plan=None):
@@ -575,9 +378,10 @@ class ReleaseFlowTests(unittest.TestCase):
         with patch.object(self, "cos", side_effect=cos), self.assertRaisesRegex(ValueError, "SHA-256"):
             self.execute()
         self.assertEqual(self.uploads, [*self.plan["macos_assets"], self.plan["daemon_assets"][0]])
-        self.assertNotIn("manifest", self.events)
+        self.assertNotIn("manifest:beta", self.events)
         for name, content in self.original.items():
             self.assertEqual((self.web / name).read_text(), content)
+
 
     def test_daemon_docs_follow_their_own_version_and_reject_newer_or_mixed(self):
         changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
@@ -594,11 +398,6 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GitHub/COS 下载链接"):
             website.prepare(self.web, "0.2.0", self.plan["cos_url"])
 
-    def test_plan_lists_daemon_archives_beside_the_dmg_mirror(self):
-        self.assertEqual(self.plan["daemon_assets"], ["Ait-0.2.0-daemon-linux-x64.tar.gz", "Ait-0.2.0-daemon-macos-arm64.tar.gz"])
-        self.assertEqual(self.plan["daemon_cos_urls"]["Ait-0.2.0-daemon-macos-arm64.tar.gz"],
-                         f"{MIRROR}/v0.2.0/Ait-0.2.0-daemon-macos-arm64.tar.gz")
-        self.assertIn(website.DAEMON_DOCS[0], self.plan["website_files"])
 
     def test_manifest_failure_preserves_both_download_entries(self):
         self.fail_manifest = True
@@ -608,7 +407,8 @@ class ReleaseFlowTests(unittest.TestCase):
             self.assertEqual((self.web / name).read_text(), content)
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_manifest = False
-        self.assertEqual(self.execute()["phase"], "complete")
+        self.assertEqual(self.execute()["phase"], "beta-complete")
+
 
     def test_corrupt_dmg_never_reaches_cos_or_website(self):
         self.github.corrupt = ".dmg"
@@ -618,50 +418,6 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual((self.web / website.SITE).read_text(), self.original[website.SITE])
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
 
-    def test_server_validation_failure_prevents_complete_and_can_resume(self):
-        self.fail_server_build = True
-        with self.assertRaisesRegex(ValueError, "server build failure"):
-            self.execute()
-        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
-        self.assertEqual(state["phase"], "server-download-updated")
-        self.assertTrue(state["website"]["validated"])
-        self.assertFalse(state["server_download"]["validated"])
-        self.fail_server_build = False
-        result = self.execute()
-        self.assertEqual(result["phase"], "complete")
-        self.assertTrue(result["server_download"]["validated"])
-        self.assertEqual(self.events.count("push-tag"), 1)
-        self.assertEqual(self.events.count("publish"), 1)
-
-    def test_newer_server_download_stops_before_tag_or_release(self):
-        login = self.server / server_download.LOGIN
-        login.write_text(self.original_login.replace("0.1.4", "0.3.0"))
-        with self.assertRaisesRegex(ValueError, "ait-server.*更新的版本"):
-            self.execute()
-        self.assertNotIn("push-tag", self.events)
-        self.assertNotIn("publish", self.events)
-        self.assertIn("0.3.0", login.read_text())
-
-    def test_legacy_complete_requires_server_validation_and_can_be_resumed(self):
-        self.execute()
-        path = self.root / "artifacts/releases/v0.2.0/state.json"
-        state = json.loads(path.read_text())
-        del state["server_download"]
-        path.write_text(json.dumps(state))
-        result = release.summary(state)
-        self.assertEqual(result["phase"], "download-links-pending")
-        self.assertFalse(result["server_download"]["validated"])
-        result = self.execute()
-        self.assertEqual(result["phase"], "complete")
-        self.assertTrue(result["server_download"]["validated"])
-        self.assertEqual(self.events.count("push-tag"), 1)
-
-    def test_summary_does_not_disclose_recorded_file_contents(self):
-        self.execute()
-        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
-        result = release.summary(state)
-        self.assertEqual(result["server_download"]["files"], list(server_download.FILES))
-        self.assertNotIn("<small>", json.dumps(result))
 
     def test_replaced_assets_stop_resume(self):
         self.fail_cos = True
@@ -673,14 +429,6 @@ class ReleaseFlowTests(unittest.TestCase):
             self.execute()
         self.assertNotIn("cos", self.events)
 
-    def test_website_build_failure_is_resumable_without_losing_changes(self):
-        self.fail_build = True
-        with self.assertRaisesRegex(ValueError, "build failure"):
-            self.execute()
-        self.assertIn(self.plan["cos_url"], (self.web / website.SITE).read_text())
-        self.fail_build = False
-        self.assertEqual(self.execute()["phase"], "complete")
-        self.assertEqual(self.events.count("push-tag"), 1)
 
     def test_plan_is_offline_and_does_not_create_state(self):
         with patch.object(sys, "argv", ["release", "plan", "0.2.0"]), \
@@ -688,17 +436,174 @@ class ReleaseFlowTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             release.main()
         self.assertFalse((self.root / "artifacts").exists())
-        self.assertLess(self.plan["steps"].index("pause-before-finalize"),
-                        self.plan["steps"].index("finalize-github-release"))
+        self.assertEqual(self.plan["workflow"], "beta")
+        self.assertNotIn("pause-before-finalize", self.plan["steps"])
+        self.assertNotIn("website_checks", self.plan)
 
-    def test_cli_requires_explicit_continue_flag(self):
-        for flags, expected in (([], False), (["--continue"], True)):
-            with self.subTest(flags=flags), \
-                 patch.object(sys, "argv", ["release", "run", "0.2.0", *flags]), \
-                 patch.object(release, "execute", return_value={}) as execute, \
+    def test_default_run_distributes_public_beta_without_stable_side_effects(self):
+        del self.args.continue_release
+        result = self.execute()
+        self.assertEqual(result["phase"], "beta-complete")
+        self.assertFalse(result["awaiting_confirmation"])
+        self.assertFalse(result["github_release"]["draft"])
+        self.assertTrue(result["github_release"]["prerelease"])
+        self.assertNotIn("continue_command", result)
+        self.assertEqual(result["promote_command"], "./scripts/release promote 0.2.0")
+        self.assertEqual(len(result["assets"]), 10)
+        self.assertEqual(self.uploads, list(release.mirrored_assets(self.plan)))
+        self.assertLess(self.events.index("download"), self.events.index("beta-publish"))
+        self.assertLess(self.events.index("beta-publish"), self.events.index("cos"))
+        self.assertEqual(self.events[-1], "manifest:beta")
+        self.assertNotIn("promote", self.events)
+        self.assertFalse(any(event.startswith(("npm", "server:")) for event in self.events))
+        for name, content in self.original.items():
+            self.assertEqual((self.web / name).read_text(), content)
+        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
+        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertEqual(self.events.count("download"), 1)
+        self.assertEqual(self.events.count("beta-publish"), 1)
+
+    def test_beta_does_not_depend_on_other_repositories_or_newer_stable(self):
+        original = self.git
+        def only_ait(directory, *args):
+            self.assertEqual(directory, self.ait)
+            return original(directory, *args)
+        with patch.object(self, "git", side_effect=only_ait), \
+             patch.object(self.github, "require_latest", side_effect=AssertionError("stable guard")):
+            self.assertEqual(self.execute()["phase"], "beta-complete")
+
+    def test_legacy_continuation_authorization_never_promotes_stable(self):
+        self.execute()
+        path = self.root / "artifacts/releases/v0.2.0/state.json"
+        state = json.loads(path.read_text())
+        state.update(phase="github-draft-ready", awaiting_confirmation=True, continuation_authorized=True)
+        path.write_text(json.dumps(state))
+        self.events.clear()
+        self.assertEqual(self.execute()["phase"], "beta-complete")
+        self.assertNotIn("promote", self.events)
+        self.assertNotIn("manifest:latest", self.events)
+
+    def test_continue_and_installers_only_are_not_beta_shortcuts(self):
+        self.args.continue_release = True
+        with self.assertRaisesRegex(ValueError, "promote"):
+            self.execute()
+        self.assertEqual(self.events, [])
+        self.args.continue_release = False
+        self.args.installers_only = True
+        with self.assertRaisesRegex(ValueError, "完整"):
+            self.execute()
+        self.assertEqual(self.events, [])
+
+    def test_promotion_is_separate_and_completes_only_after_production_checks(self):
+        self.execute()
+        self.events.clear()
+        result = self.execute(promote=True)
+        self.assertEqual(result["phase"], "stable-complete")
+        self.assertFalse(result["github_release"]["prerelease"])
+        self.assertEqual(result["promotion"]["status"], "complete")
+        self.assertNotIn("push-tag", self.events)
+        self.assertNotIn("download", self.events)
+        self.assertNotIn("beta-publish", self.events)
+        self.assertNotIn("manifest:beta", self.events)
+        self.assertLess(self.events.index("promote"), self.events.index("manifest:latest"))
+        self.assertLess(self.events.index("manifest:latest"), self.events.index("npm ci"))
+        self.assertLess(self.events.index("website-deploy"), self.events.index("server-online"))
+        self.assertIn(self.plan["cos_url"], (self.web / website.SITE).read_text())
+        self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
+
+    def test_promotion_requires_an_existing_public_release(self):
+        with self.assertRaisesRegex(ValueError, "已有发布记录"):
+            self.execute(promote=True)
+        self.assertEqual(self.events, [])
+        self.execute()
+        self.github.value.update(draft=True, published_at=None)
+        self.events.clear()
+        with self.assertRaisesRegex(ValueError, "已公开"):
+            self.execute(promote=True)
+        self.assertNotIn("promote", self.events)
+        self.assertNotIn("manifest:latest", self.events)
+
+    def test_failed_production_verification_is_not_complete_and_can_resume(self):
+        self.execute()
+        with patch.object(self, "deliver_server", side_effect=ValueError("server offline")), \
+             self.assertRaisesRegex(ValueError, "server offline"):
+            self.execute(promote=True)
+        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
+        self.assertNotEqual(state["phase"], "stable-complete")
+        self.assertNotEqual(state["promotion"].get("status"), "complete")
+        self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
+        self.assertEqual(self.events.count("push-tag"), 1)
+        self.assertEqual(self.events.count("download"), 1)
+
+    def test_rechecking_completed_promotion_clears_completion_before_source_verification(self):
+        self.execute()
+        self.execute(promote=True)
+        with self.assertRaisesRegex(ValueError, "source invalid"):
+            self.execute(ValueError("source invalid"), promote=True)
+        state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
+        self.assertEqual(state["phase"], "stable-preparing")
+        self.assertEqual(state["promotion"]["status"], "running")
+
+    def test_cli_has_distinct_workflows_and_rejects_continue(self):
+        for action in ("run", "promote"):
+            with patch.object(sys, "argv", ["release", action, "0.2.0"]), \
+                 patch.object(release, "execute", return_value={}) as beta, \
+                 patch.object(release, "promote", return_value={}) as stable, \
                  contextlib.redirect_stdout(io.StringIO()):
                 release.main()
-            self.assertEqual(execute.call_args.args[0].continue_release, expected)
+            self.assertEqual(beta.call_count, int(action == "run"))
+            self.assertEqual(stable.call_count, int(action == "promote"))
+        with patch.object(sys, "argv", ["release", "run", "0.2.0", "--continue"]), \
+             contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            release.main()
+
+    def test_github_beta_is_public_prerelease_without_latest_and_never_demotes_stable(self):
+        github = release.GitHub()
+        old = dict(self.github.value)
+        published = {**old, "draft": False, "prerelease": True, "published_at": "2026-11-08T00:00:00Z"}
+        with patch.object(github, "release", return_value=published), patch.object(release, "command") as command:
+            github.publish_beta(self.plan, old)
+        argv = command.call_args.args[0]
+        self.assertIn("--prerelease", argv)
+        self.assertIn("--latest=false", argv)
+        for value in (published, {**published, "prerelease": False}):
+            with patch.object(github, "release", return_value=value), patch.object(release, "command") as command:
+                github.publish_beta(self.plan, value)
+            command.assert_not_called()
+
+    def test_github_stable_promotion_checks_actual_latest(self):
+        github = release.GitHub()
+        beta = {**self.github.value, "draft": False, "prerelease": True, "published_at": "2026-11-08T00:00:00Z"}
+        stable = {**beta, "prerelease": False}
+        with patch.object(github, "require_latest"), patch.object(github, "release", return_value=stable), \
+             patch.object(github, "api", return_value={"tag_name": "v0.1.9"}), patch.object(release, "command"), \
+             self.assertRaises(ValueError):
+            github.promote(self.plan, beta)
+
+    def test_promotion_explicitly_dispatches_aur_once_after_online_verification(self):
+        self.execute()
+        result = self.execute(promote=True)
+        self.assertEqual(result["promotion"]["aur_dispatch"],
+                         {"status": "requested", "tag": "v0.2.0", "workflow": "publish-aur.yml"})
+
+    def test_all_website_languages_and_historical_notes_are_preserved(self):
+        for name in ("platforms", "daemon"):
+            source = self.web / f"content/docs/en/{name}.md"
+            target = self.web / f"content/docs/ja/{name}.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source.read_text())
+        for language in ("zh", "en", "ja"):
+            (self.web / f"content/docs/{language}/quick-start.md").write_text("Service examples target v0.1.8.\n")
+        history = "[0.1.8 release notes](https://github.com/ait-app/ait/releases/tag/v0.1.8)"
+        for language in ("zh", "en", "ja"):
+            path = self.web / f"content/docs/{language}/daemon.md"
+            path.write_text(path.read_text() + history)
+        changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
+        self.assertIn("content/docs/ja/platforms.md", changes)
+        for language in ("zh", "en", "ja"):
+            self.assertIn("v0.2.0", changes[f"content/docs/{language}/quick-start.md"]["content"])
+            self.assertIn(history, changes[f"content/docs/{language}/daemon.md"]["content"])
+
 
     def test_unexpected_local_edit_survives_a_partial_website_update(self):
         changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
@@ -709,6 +614,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual((self.web / website.DOCS[0]).read_text(), "user edit")
         self.assertEqual((self.web / website.DOCS[1]).read_text(), self.original[website.DOCS[1]])
 
+
     def test_duplicate_checksum_and_wrong_build_source_are_rejected(self):
         line = f"{'0' * 64}  example.dmg\n"
         with self.assertRaises(ValueError):
@@ -716,11 +622,13 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.validate_build_info({**self.github.info, "sourceCommit": "b" * 40}, self.plan, SHA)
 
+
     def test_newer_website_version_and_beta_cannot_be_overwritten(self):
         with self.assertRaises(ValueError):
             website.prepare(self.web, "0.1.2", self.plan["cos_url"])
         with self.assertRaises(ValueError):
             release.release_plan("0.2.0-beta.1")
+
 
     def test_completed_failed_workflow_stops_without_waiting_for_assets(self):
         github = release.GitHub()
@@ -732,22 +640,12 @@ class ReleaseFlowTests(unittest.TestCase):
             github.wait_ready(self.plan, SHA, self.root, 30, 1, lambda run: None)
         sleep.assert_not_called()
 
-    def test_installers_only_waits_without_downloading_build_info(self):
-        github = release.GitHub()
-        run = {"id": 123, "head_branch": "main", "event": "workflow_dispatch", "head_sha": SHA,
-               "path": release.WORKFLOW, "status": "completed", "conclusion": "success",
-               "html_url": self.github.info["workflowRunUrl"]}
-        with patch.object(github, "release", return_value=self.github.value), \
-             patch.object(github, "api", return_value={"workflow_runs": [run]}), \
-             patch.object(github, "download") as download:
-            actual, _ = github.wait_ready(self.plan, SHA, self.root, 30, 1, lambda run: None, installers_only=True)
-        download.assert_not_called()
-        self.assertTrue(actual["draft"])
 
     def test_draft_release_can_be_found_in_authenticated_release_list(self):
         github = release.GitHub()
         with patch.object(github, "api", side_effect=[None, [self.github.value]]):
             self.assertTrue(github.release("v0.2.0")["draft"])
+
 
     def test_real_git_website_preflight_accepts_partial_own_patch_and_preserves_other_edits(self):
         def run(*arguments, cwd=self.web):
@@ -771,6 +669,7 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "编排之外"):
             release.prepare_website(self.web, state, self.plan)
         self.assertEqual(unrelated.read_text(), "keep this")
+
 
 
 if __name__ == "__main__":
