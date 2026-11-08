@@ -18,15 +18,12 @@ cp config.toml.example config.toml
 ./scripts/release run 0.2.2 --source-commit <完整commit-SHA> --required-assets
 ./scripts/release status 0.2.2
 
-# 只 finalize GitHub：正式 Release + Latest，不调用 COS/网站/服务端
-./scripts/release finalize 0.2.2
-
 # 用户明确要求 COS 稳定推广时，复用同批产物
 ./scripts/release plan 0.2.2 --workflow stable
 ./scripts/release promote 0.2.2
 ```
 
-版本号仅为示例。常规 run 自动发布 GitHub 正式 Release 并更新 Latest，COS 只更新 Beta，记录 release-complete 后停止。GitHub 的正式版/Latest 不等于 COS 的 latest/stable：COS 稳定清单、下载入口、官网部署和服务端生产验证只由独立 promote 执行。finalize 只完成 GitHub，记录 github-finalized；stable-complete 则要求官网和服务端线上验证。Draft ready 不暂停，旧 --continue 已移除。
+版本号仅为示例。常规 run 自动发布 GitHub 正式 Release 并更新 Latest，COS 只更新 Beta，记录 release-complete 后停止。GitHub 的正式版/Latest 不等于 COS 的 latest/stable：COS 稳定清单、下载入口、官网部署和服务端生产验证只由独立 promote 执行。GitHub finalize 已合入 run，无须另行执行；旧独立 finalize 入口已移除。stable-complete 则要求官网和服务端线上验证。Draft ready 不暂停，旧 --continue 已移除。
 
 准备桌面版本时也需同步已提交的 iOS 原生元数据与本地 Pod 锁文件。`run` 从锁定源码检查原生版本、build number、本地 Pod 版本及 checksum，全部通过后才推送标签；具体步骤与 Node、Ruby、锁定 CocoaPods 的要求见 [准备发布源码](docs/ait-release.md#准备发布源码)。
 

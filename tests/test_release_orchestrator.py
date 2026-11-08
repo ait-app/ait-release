@@ -208,7 +208,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.events.append('server-online')
         return {'verified': True}
 
-    def execute(self, source_error=None, *, promote=False, github_only=False):
+    def execute(self, source_error=None, *, promote=False):
         with patch.object(release, "git", side_effect=self.git), \
              patch.object(release, "command", side_effect=self.command), \
              patch.object(release, "verify_source", side_effect=source_error), \
@@ -220,7 +220,7 @@ class ReleaseFlowTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             if promote:
                 return release.promote(self.args, self.github)
-            return release.finalize(self.args, self.github) if github_only else release.execute(self.args, self.github)
+            return release.execute(self.args, self.github)
 
     def test_invalid_ios_source_stops_before_tag_publish_and_download(self):
         with self.assertRaisesRegex(ValueError, "iOS 版本"):
@@ -544,16 +544,14 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(state["promotion"]["status"], "running")
 
     def test_cli_has_distinct_workflows_and_rejects_continue(self):
-        for action in ("run", "finalize", "promote"):
+        for action in ("run", "promote"):
             with patch.object(sys, "argv", ["release", action, "0.2.0"]), \
                  patch.object(release, "execute", return_value={}) as beta, \
-                 patch.object(release, "finalize", return_value={}) as github, \
                  patch.object(release, "promote", return_value={}) as stable, \
                  contextlib.redirect_stdout(io.StringIO()):
                 release.main()
             self.assertEqual(beta.call_count, int(action == "run"))
             self.assertEqual(stable.call_count, int(action == "promote"))
-            self.assertEqual(github.call_count, int(action == "finalize"))
         with patch.object(sys, "argv", ["release", "run", "0.2.0", "--continue"]), \
              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             release.main()
@@ -605,39 +603,54 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertFalse(any(args[:3] in (["gh", "release", "edit"], ["gh", "workflow", "run"]) for args in commands))
         self.assertEqual(self.github.latest, "v0.3.0")
 
-    def test_github_only_finalize_has_no_cos_calls_and_keeps_existing_beta_record(self):
+    def test_run_resumes_legacy_github_finalization_and_completes_cos_beta(self):
         self.execute()
         path = self.root / "artifacts/releases/v0.2.0/state.json"
-        beta = json.loads(path.read_text())["beta_delivery"]
-        self.github.value.update(draft=False, prerelease=True)
-        self.github.latest = "v0.1.9"
+        state = json.loads(path.read_text())
+        state.update(phase="github-finalized", finalize_command="./scripts/release finalize 0.2.0")
+        state.pop("beta_delivery")
+        path.write_text(json.dumps(state))
         self.events.clear()
-        self.uploads.clear()
-        with patch.object(self, "cos", side_effect=AssertionError("No COS, including preflight")), \
-             patch.object(self, "manifest", side_effect=AssertionError("No COS manifest")):
-            result = self.execute(github_only=True)
-        self.assertEqual(result["phase"], "github-finalized")
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(result["resume_command"], "./scripts/release run 0.2.0 --required-assets")
+        self.assertNotIn("finalize_command", result)
+        self.assertNotIn("finalize_command", json.loads(path.read_text()))
         self.assertFalse(result["github_release"]["draft"])
         self.assertFalse(result["github_release"]["prerelease"])
         self.assertEqual(self.github.latest, "v0.2.0")
-        self.assertEqual(result["beta_delivery"], beta)
-        self.assertEqual(self.events, ["github-finalize"])
-        self.assertEqual(self.uploads, [])
+        self.assertNotIn("github-finalize", self.events)
+        self.assertNotIn("download", self.events)
+        self.assertEqual(self.events[-1], "manifest:beta")
+        self.assertNotIn("manifest:latest", self.events)
 
-    def test_github_only_finalize_requires_existing_record_without_starting_a_build(self):
-        with patch.object(self, "cos", side_effect=AssertionError("No COS")), \
-             self.assertRaisesRegex(ValueError, "已有发布记录"):
-            self.execute(github_only=True)
-        self.assertEqual(self.events, [])
-        self.assertFalse(self.tag_exists)
+    def test_run_converts_existing_prerelease_to_formal_latest(self):
+        self.execute()
+        self.github.value.update(prerelease=True)
+        self.github.latest = "v0.1.9"
+        self.events.clear()
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertFalse(result["github_release"]["prerelease"])
+        self.assertEqual(self.github.latest, "v0.2.0")
+        self.assertEqual(self.events.count("github-finalize"), 1)
+        self.assertNotIn("manifest:latest", self.events)
 
-    def test_github_plan_and_legacy_beta_plan_show_correct_boundaries(self):
-        github_plan = release.release_plan("0.2.0", "github")
-        self.assertEqual(github_plan["steps"], ["verify-existing-artifacts", "finalize-github-release-and-latest"])
-        self.assertNotIn("website_checks", github_plan)
+    def test_release_plan_includes_github_finalization_and_independent_cos_stable_plan(self):
+        plan = release.release_plan("0.2.0")
+        self.assertIn("finalize-github-release-and-latest", plan["steps"])
+        self.assertEqual(plan["steps"][-1], "release-complete")
+        self.assertNotIn("finalize_command", plan)
+        self.assertNotIn("website_checks", plan)
         self.assertEqual(release.release_plan("0.2.0", "beta")["workflow"], "release")
         stable_plan = release.release_plan("0.2.0", "stable")
         self.assertFalse(any("github" in step for step in stable_plan["steps"]))
+
+    def test_removed_finalize_command_and_plan_are_rejected(self):
+        for arguments in (["finalize", "0.2.0"], ["plan", "0.2.0", "--workflow", "github"]):
+            with patch.object(sys, "argv", ["release", *arguments]), \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                release.main()
 
     def test_older_github_release_stops_before_latest_or_cos_changes(self):
         self.github.latest = "v0.3.0"
