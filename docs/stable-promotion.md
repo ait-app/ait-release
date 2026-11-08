@@ -1,6 +1,6 @@
 # COS 稳定版推广工作流
 
-仅在用户明确要求 COS 稳定通道（latest/stable）、手动下载或官网/服务端入口上线时执行。此流程独立于常规 release，复用已验证的同批产物，不重新打标签或构建。GitHub 正式 Release/Latest 已在常规流程完成；通用 finalize 或“更新 GitHub Latest”使用 `release finalize`，不进入此流程。
+仅在用户明确要求 COS 稳定通道（latest/stable）、手动下载或官网/服务端入口上线时执行。此流程独立于常规 release，复用已验证的同批产物，不重新打标签或构建。GitHub 正式 Release/Latest 已在常规流程完成；GitHub finalize 已合入 `release run`，不进入此流程。
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
 
 ## 自动执行
 
-- 重新核对源码、原生元数据、标签、工作流、全部附件和本地缓存。无发布记录、标签缺失、GitHub 仍为 Draft/Prerelease 时停止，先完成 run/finalize。
+- 重新核对源码、原生元数据、标签、工作流、全部附件和本地缓存。无发布记录、标签缺失、GitHub 仍为 Draft/Prerelease 时停止，先完成 run。
 - 只读核对 GitHub 公开正式版与附件，不修改 Release/Latest；GitHub 已有更新版本不会阻止单独选择较早的 COS 稳定版。
 - 复核 COS 六个版本对象，最后发布稳定清单，更新顶层手动下载和 channels.latest，保留现有 beta/其他字段。
 - 更新官网全部现有文档语言的 DMG、daemon、quick-start 和内容来源，保留历史迁移链接；执行 npm ci/check/build/verify 与生成链接检查。

@@ -31,14 +31,14 @@ Draft 是构建期间的中间状态。校验成功后自动以 `draft=false`、
 ./scripts/release status 0.2.2
 ```
 
-版本号仅为示例。`plan` 离线预览；`run` 默认完整必需下载范围，与 `--required-assets` 相同；`status` 读取上次记录。旧 `--continue` 和三文件 `--installers-only` 已移除。
+版本号仅为示例。`plan` 离线预览；`run` 默认完整必需下载范围，与 `--required-assets` 相同；`status` 读取上次记录。GitHub finalize 已合入 run，旧独立 `finalize` 命令、`--workflow github`、`--continue` 和三文件 `--installers-only` 已移除。
 
 ## 构建、校验与分发
 
 1. 标签触发 ait 的 release.yml。Linux、macOS、Windows、Web 镜像及 Release 汇总通过；macOS 必须签名、公证，成品门禁通过。
 2. 核对 BUILD-INFO 的源码、标签、版本和成功工作流。下载前后比对附件 ID、大小、digest、更新时间，来源变化即停止。
 3. 本地备齐 10 个文件：DMG、ZIP、两份 blockmap、Linux/macOS 两个 daemon、一个 Linux DEB，以及 SHA256SUMS、BUILD-INFO、latest-mac.yml。逐项核对本地字节、大小与远端摘要；其余 checksum 列出的官方附件核对远端摘要。Windows 和多余 Linux 格式不下载，Linux DEB 不上传 COS。
-4. GitHub Draft 自动公开为正式 Release 并更新 Latest；旧 Prerelease 记录取消预发布标记，已是正式 Latest 时幂等复用。通过 GitHub API 确认 draft=false、prerelease=false、Latest 指向本版，并复核附件未变；已有更新的 GitHub Latest 时停止，防止回退。
+4. GitHub Draft 自动公开为正式 Release 并更新 Latest；旧 Prerelease 记录取消预发布标记，已是正式 Latest 时幂等复用。通过 GitHub API 确认 draft=false、prerelease=false、Latest 指向本版，并复核附件未变；已有更新的 GitHub Latest 时停止，防止回退。发布说明同步真实的公开状态，测试/兼容性限制如实保留。
 5. 顺序上传 DMG、ZIP、两份 blockmap、两个 daemon 至 COS v<version>/。同名同大小且 SHA-256 元数据一致时复用；冲突保留原对象并停止。每个文件检查匿名 HEAD、单段 Range、大小及摘要元数据。
 6. 从真实 latest-mac.yml 校验 ZIP/DMG SHA-512、大小与日期，最后只更新根清单 channels.beta；保留顶层稳定版本、macos 手动下载、channels.latest 和其他字段。
 7. GitHub 正式 Release/Latest、COS 文件和 Beta 清单均验证成功后记录 `release-complete`，常规流程结束。该完成条件不包含 COS 稳定清单、官网部署或服务端稳定入口验证。GitHub/AUR 等既有异步自动化单独跟进，不纳入 COS 稳定推广。
@@ -47,7 +47,7 @@ GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。重�
 
 ## 恢复与重建
 
-状态和产物位于 `artifacts/releases/v<version>/`，已被 Git 忽略。状态分别记录 `github_finalization`、`beta_delivery` 与 `promotion`，报告提供 `resume_command`、`finalize_command` 和独立 `promote_command`。旧 Draft/Prerelease/beta-complete 记录重跑 run 后完成 GitHub 正式版/Latest 和 COS Beta；历史继续授权不触发 COS 稳定推广。
+状态和产物位于 `artifacts/releases/v<version>/`，已被 Git 忽略。状态分别记录 `github_finalization`、`beta_delivery` 与 `promotion`，报告提供统一的 `resume_command` 和独立 `promote_command`。旧 Draft/Prerelease/github-finalized/beta-complete 记录重跑 run 后完成 GitHub 正式版/Latest 和 COS Beta；旧 finalize_command 会移除，历史继续授权不触发 COS 稳定推广。
 
 历史三文件或九文件缓存升级为完整必需范围时，仅复用与当前远端指纹完全匹配的条目，再补齐缺失文件。
 
@@ -58,19 +58,6 @@ GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。重�
 ```
 
 仅接受来源匹配的手动 Release 构建；已安装同版本的用户需手动重装。
-
-## 只 finalize GitHub
-
-用户说“finalize release”“取消 Prerelease”或“更新 GitHub Latest”时，使用专用入口：
-
-```sh
-./scripts/release plan 0.2.2 --workflow github
-./scripts/release finalize 0.2.2
-```
-
-它要求已有版本记录和标签，复核源码、构建与附件后，只将 GitHub 设为正式 Release 并更新 Latest，记录 `github-finalized`。不调用 COS（包括鉴权预检、上传和清单发布），也不操作官网或服务端。已分发的 COS Beta 结果保留，未完成的 COS 步骤不会被标为完成。GitHub 发布说明应同步真实的公开状态，测试/兼容性限制如实保留。
-
-同版本重建的 finalize 也须传 `--source-commit <重建源码完整SHA> --resume-rebuild`。单独 finalize 不是 COS 稳定发布授权，GitHub Release/Latest 更新也不表示 COS 稳定下载已经更新。
 
 ## COS 稳定分发的边界
 

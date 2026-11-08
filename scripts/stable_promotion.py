@@ -11,7 +11,7 @@ import website_release as website
 def execute(args, github=None):
     plan, directory, state, ready, github = release.prepare_artifacts(args, github, promotion=True)
     if ready.get("draft") or ready.get("prerelease") or not ready.get("published_at"):
-        raise ValueError("COS 稳定推广要求已公开的 GitHub 正式 Release；请先执行 release finalize。")
+        raise ValueError("COS 稳定推广要求已公开的 GitHub 正式 Release；请先执行 release run。")
     web, server = (Path(plan[key]) for key in ("website_directory", "server_directory"))
     for name, path in (("ait-web", web), ("ait-server", server)):
         if release.git(path, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != release.REPOS[name]:

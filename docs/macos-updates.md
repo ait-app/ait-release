@@ -1,6 +1,6 @@
 # macOS COS 目录与更新清单
 
-常规 `release run` 公开 GitHub 正式 Release 并更新 GitHub Latest，上传并验证 COS 文件后只发布根 JSON 的 beta 通道；独立 `release promote` 才更新 COS 稳定清单、手动下载和生产入口。`release finalize` 仅操作 GitHub，不调用本清单链路。文件名和字节与明确标签的 GitHub Release 一致，保留旧版本目录供已安装客户端获取旧 blockmap。
+常规 `release run` 公开 GitHub 正式 Release 并更新 GitHub Latest，上传并验证 COS 文件后只发布根 JSON 的 beta 通道；独立 `release promote` 才更新 COS 稳定清单、手动下载和生产入口。GitHub finalize 已包含在常规 run 中，不需要另行执行。文件名和字节与明确标签的 GitHub Release 一致，保留旧版本目录供已安装客户端获取旧 blockmap。
 
 ```text
 latest-macos.json
