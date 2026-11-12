@@ -200,7 +200,7 @@ def publish(directory, version, env_file, *, channel="latest"):
                               ACL="public-read", ContentType="application/json", CacheControl="no-cache",
                               Metadata={"x-cos-meta-sha256": digest, "x-cos-meta-release-version": stable_version,
                                         "x-cos-meta-update-channel": channel, "x-cos-meta-channel-version": version})
-            url = f"https://{config['bucket']}.cos.{config['region']}.myqcloud.com/{KEY}"
+            url = f"{cos.public_base(config)}/{KEY}"
             cos.require_same_object(client.head_object(Bucket=config["bucket"], Key=KEY), {"size": len(body), "sha256": digest})
             check_public(url, body)
     except CosServiceError as error:

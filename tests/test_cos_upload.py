@@ -44,7 +44,17 @@ class CosUploadTests(unittest.TestCase):
         plan = json.loads(result.stdout)
         self.assertEqual(plan["status"], "dry-run")
         self.assertEqual(plan["sha256"], hashlib.sha256(self.file.read_bytes()).hexdigest())
-        self.assertEqual(plan["url"], f"https://{self.config['bucket']}.cos.{self.config['region']}.myqcloud.com/{self.file.name}")
+        self.assertEqual(plan["url"], f"{cos.public_base(self.config)}/{self.file.name}")
+
+    def test_public_base_uses_the_custom_domain_or_falls_back_to_the_default(self):
+        self.assertEqual(cos.public_base({**self.config, "public_base_url": "https://download.aitapp.cn"}),
+                         "https://download.aitapp.cn")
+        default = {key: value for key, value in self.config.items() if key != "public_base_url"}
+        self.assertEqual(cos.public_base(default), f"https://{default['bucket']}.cos.{default['region']}.myqcloud.com")
+        for bad in ("http://download.aitapp.cn", "https://download.aitapp.cn/", "https://download.aitapp.cn/v1"):
+            (self.root / "config/cos.json").write_text(json.dumps({**default, "public_base_url": bad}))
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "public_base_url"):
+                cos.target()
 
     def test_preview_never_reads_credentials_or_connects(self):
         with patch.object(sys, "argv", ["cos", "upload", str(self.file), "--version", "0.2.0", "--dry-run"]), \

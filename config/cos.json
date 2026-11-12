@@ -1,5 +1,6 @@
 {
   "bucket": "ait-release-1251719274",
   "region": "ap-shanghai",
-  "key_prefix": ""
+  "key_prefix": "",
+  "public_base_url": "https://download.aitapp.cn"
 }

@@ -9,7 +9,8 @@
 - 存储桶：`ait-release-1251719274`。
 - 地域：`ap-shanghai`（上海）。
 - 对象前缀：空；正式编排额外使用 `v<version>/` 目录。
-- 示例 URL：`https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/v<version>/Ait-<version>-macos-arm64.dmg`。
+- 公开域名：`public_base_url` 为 `https://download.aitapp.cn`，绑定到同一存储桶。上传校验、版本目录链接、`latest-macos.json` 的公开检查与 `macos.cos_url` 都使用它。COS 默认域名 `ait-release-1251719274.cos.ap-shanghai.myqcloud.com` 仍可读取同一对象，但拒绝公开下载 APK/IPA（`DownloadForbidden`），新链接不再使用。
+- 示例 URL：`https://download.aitapp.cn/v<version>/Ait-<version>-macos-arm64.dmg`。
 
 `upload --version-directory` 上传带版本号的安装文件及伴随文件。`publish-macos` 是唯一可覆盖根目录 `latest-macos.json` 的入口：先复核版本目录文件，再从本次 builder 清单生成真实元数据并公开验证。完整顺序、服务端路由与首次上线配置见 [macOS 更新清单](macos-updates.md)。GitHub 的 `latest-mac.yml` 与 `SHA256SUMS` 保留在 Release，供生成和校验使用。
 

@@ -391,6 +391,9 @@ class ReleaseFlowTests(unittest.TestCase):
     def test_daemon_docs_follow_their_own_version_and_reject_newer_or_mixed(self):
         changes = website.prepare(self.web, "0.2.0", self.plan["cos_url"])
         self.assertIn("(v0.2.0)", changes[website.DAEMON_DOCS[1]]["content"])
+        self.assertTrue(self.plan["cos_url"].startswith("https://download.aitapp.cn/v0.2.0/"))
+        for name in (website.SITE, *website.DOCS, *website.DAEMON_DOCS):
+            self.assertNotIn("myqcloud.com", changes[name]["content"], name)
         (self.web / website.DAEMON_DOCS[0]).write_text(daemon_doc("0.3.0", "下载"))
         (self.web / website.DAEMON_DOCS[1]).write_text(daemon_doc("0.3.0", "Download"))
         with self.assertRaisesRegex(ValueError, "daemon 文档已指向更新的版本"):
@@ -469,21 +472,34 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.events.count("download"), 1)
         self.assertEqual(self.events.count("github-finalize"), 1)
 
-    def test_android_apk_is_mirrored_after_beta_without_a_public_download_claim(self):
+    def test_android_apk_is_mirrored_after_beta_and_verified_on_the_custom_domain(self):
         apk = release.android_asset(self.plan)
         self.github = FakeGitHub(self.plan, self.events, extra=(apk,))
         result = self.execute()
         self.assertEqual(result["phase"], "release-complete")
         self.assertEqual(self.uploads, [*release.mirrored_assets(self.plan), apk])
-        self.assertFalse(self.public_checks[apk])
-        self.assertTrue(all(self.public_checks[name] for name in release.mirrored_assets(self.plan)))
+        self.assertTrue(all(self.public_checks.values()))
         self.assertLess(self.events.index("manifest:beta"), len(self.events) - 1)
         self.assertEqual(result["android_cos"]["status"], "uploaded")
-        self.assertEqual(result["android_cos"]["public_download"], "not-verified")
+        self.assertEqual(result["android_cos"]["public_download"], "verified")
+        self.assertTrue(result["android_cos"]["url"].startswith("https://download.aitapp.cn/"))
         self.assertTrue(result["android_cos"]["url"].endswith(f"/v0.2.0/{apk}"))
         self.assertEqual(result["android_cos"]["sha256"], hashlib.sha256(self.github.payloads[apk]).hexdigest())
         self.assertEqual(self.execute()["android_cos"]["status"], "uploaded")
         self.assertEqual(self.events.count("download"), 2)
+
+    def test_android_apk_without_a_custom_domain_is_stored_but_not_claimed_public(self):
+        config = json.loads((self.root / "config/cos.json").read_text())
+        config.pop("public_base_url", None)
+        (self.root / "config/cos.json").write_text(json.dumps(config))
+        self.plan = release.release_plan("0.2.0")
+        apk = release.android_asset(self.plan)
+        self.github = FakeGitHub(self.plan, self.events, extra=(apk,))
+        result = self.execute()
+        self.assertFalse(self.public_checks[apk])
+        self.assertEqual(result["android_cos"]["public_download"], "not-verified")
+        self.assertIn("DownloadForbidden", result["android_cos"]["note"])
+        self.assertIn(".myqcloud.com/v0.2.0/", result["android_cos"]["url"])
 
     def test_missing_android_apk_is_recorded_without_an_upload(self):
         result = self.execute()

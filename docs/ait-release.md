@@ -41,7 +41,7 @@ Draft 是构建期间的中间状态。校验成功后自动以 `draft=false`、
 4. GitHub Draft 自动公开为正式 Release 并更新 Latest；旧 Prerelease 记录取消预发布标记，已是正式 Latest 时幂等复用。通过 GitHub API 确认 draft=false、prerelease=false、Latest 指向本版，并复核附件未变；已有更新的 GitHub Latest 时停止，防止回退。发布说明同步真实的公开状态，测试/兼容性限制如实保留。
 5. 顺序上传 DMG、ZIP、两份 blockmap、两个 daemon 至 COS v<version>/。同名同大小且 SHA-256 元数据一致时复用；冲突保留原对象并停止。每个文件检查匿名 HEAD、单段 Range、大小及摘要元数据。
 6. 从真实 latest-mac.yml 校验 ZIP/DMG SHA-512、大小与日期，最后只更新根清单 channels.beta；保留顶层稳定版本、macos 手动下载、channels.latest 和其他字段。
-   随后，若 Release 带有 Google 签名的 `Ait-<version>-android.apk`，按其 GitHub digest 与 SHA256SUMS 下载并上传至同一 `v<version>/`。COS 默认域名禁止公开下载 APK（`DownloadForbidden`），故只核对存储大小与 SHA-256 元数据，`android_cos.public_download` 记为 `not-verified`。无 APK 记为 `absent`，失败记为 `failed`，均不阻止 `release-complete`；修复后重跑同版本 run。
+   随后，若 Release 带有 Google 签名的 `Ait-<version>-android.apk`，按其 GitHub digest 与 SHA256SUMS 下载并上传至同一 `v<version>/`，经 `https://download.aitapp.cn` 做公开下载校验（COS 默认域名禁止下载 APK，未配置 `public_base_url` 时只核对存储并记为 `not-verified`）。无 APK 记为 `absent`，失败记为 `failed`，均不阻止 `release-complete`；修复后重跑同版本 run。
 7. GitHub 正式 Release/Latest、COS 文件和 Beta 清单均验证成功后记录 `release-complete`，常规流程结束。该完成条件不包含 COS 稳定清单、官网部署或服务端稳定入口验证。GitHub/AUR 等既有异步自动化单独跟进，不纳入 COS 稳定推广。
 
 GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。重跑同版本命令复核并复用已完成步骤，不移动标签，不覆盖不同内容。
