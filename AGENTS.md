@@ -59,3 +59,5 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 常规 beta 编排将 DMG、ZIP、生成的 blockmap 与独立 daemon 上传到 `v<version>/`，文件名与 GitHub Release 一致；保留旧版本目录。所有文件公开下载验证成功后，最后更新桶根目录 `latest-macos.json` 中的 beta 通道；顶层稳定版本、手动 DMG 地址和 latest 通道保持原值。promote 才更新稳定入口。清单由真实 `latest-mac.yml` 生成，保留摘要、大小和日期，将更新资源路径改为 `files/v<version>/<filename>`；详见 [macOS 更新清单](docs/macos-updates.md)。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --version-directory --dry-run` 可离线预览。
 
 版本目录文件同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。
+
+稳定版 GitHub Release 附带 `Ait-<version>-android.apk` 时，`run` 在更新 beta 清单后按 GitHub digest 与 `SHA256SUMS` 下载并上传到同一 `v<version>/`。COS 默认域名对 APK/IPA 返回 `DownloadForbidden`，因此 APK 只核对存储大小与 SHA-256 元数据，状态记录为 `public_download: not-verified`，绑定自定义域名前不报告公开可用，也不改名规避。缺少 APK 或 APK 镜像失败只记录在 `android_cos`，不影响 GitHub 正式版与 COS beta 完成。
