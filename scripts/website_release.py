@@ -16,6 +16,8 @@ FILES = (SITE, PAGE, *DOCS, *DAEMON_DOCS)
 DAEMON_TARGETS = ("linux-x64", "macos-arm64")
 RELEASE_DOWNLOAD = "https://github.com/ait-app/ait/releases/download"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+# Links still on a Tencent COS default domain are migrated to the configured public domain.
+LEGACY_COS_HOST = r"[a-z0-9-]+-[0-9]+\.cos\.[a-z0-9-]+\.myqcloud\.com"
 
 
 def languages(directory):
@@ -75,9 +77,10 @@ def prepare_daemon_docs(content, version, url):
             text = text.replace(f"AIT_HISTORICAL_RELEASE_{index}", original)
         mirror = url.rsplit("/", 1)[0]
         host = urlsplit(url).netloc
+        hosts = rf"(?:{re.escape(host)}|{LEGACY_COS_HOST})"
         for asset in daemon_assets(version):
-            text = re.sub(rf"https://{re.escape(host)}/(?:[A-Za-z0-9._-]+/)*{re.escape(asset)}", f"{mirror}/{asset}", text)
-        text = re.sub(rf"https://{re.escape(host)}/(?:v\$\{{VERSION\}}/)?\$\{{ASSET\}}", f"https://{host}/v${{VERSION}}/${{ASSET}}", text)
+            text = re.sub(rf"https://{hosts}/(?:[A-Za-z0-9._-]+/)*{re.escape(asset)}", f"{mirror}/{asset}", text)
+        text = re.sub(rf"https://{hosts}/(?:v\$\{{VERSION\}}/)?\$\{{ASSET\}}", f"https://{host}/v${{VERSION}}/${{ASSET}}", text)
         if f"VERSION={version}" not in text or not all(link in text for link in daemon_links(version, url)):
             raise ValueError(f"{name} 缺少 VERSION 或 GitHub/COS 下载链接，请先核对。")
         content[name] = text

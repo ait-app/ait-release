@@ -30,7 +30,19 @@ def target():
         raise ValueError("config/cos.json 的 region 无效。")
     if not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*", prefix):
         raise ValueError("key_prefix 应为空或以 / 结尾的相对目录。")
+    if "public_base_url" in config and not re.fullmatch(r"https://[a-z0-9]+(?:[.-][a-z0-9]+)*\.[a-z]{2,}", config["public_base_url"]):
+        raise ValueError("config/cos.json 的 public_base_url 应为不带路径的 https://域名。")
     return config
+
+
+def default_base(config):
+    return f"https://{config['bucket']}.cos.{config['region']}.myqcloud.com"
+
+
+def public_base(config=None):
+    # The custom domain serves the same bucket; the default domain refuses APK/IPA downloads.
+    config = config or target()
+    return config.get("public_base_url") or default_base(config)
 
 
 def read_credentials(env_file):
@@ -106,7 +118,7 @@ def upload_plan(file, version, expected_sha256=None, version_directory=False):
     return {
         "file": str(file), "version": version,
         "bucket": config["bucket"], "region": config["region"], "key": key,
-        "url": f"https://{config['bucket']}.cos.{config['region']}.myqcloud.com/{key}",
+        "url": f"{public_base(config)}/{key}",
         "size": file.stat().st_size, "sha256": digest,
     }
 

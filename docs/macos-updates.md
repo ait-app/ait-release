@@ -54,7 +54,7 @@ DMG 供手动下载安装，ZIP 供 macOS 自动更新。当前 ait 工作流生
 发布后检查（清单更新后允许服务端最多 60 秒刷新）：
 
 ```sh
-curl -fsS https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com/latest-macos.json | python3 -m json.tool
+curl -fsS https://download.aitapp.cn/latest-macos.json | python3 -m json.tool
 curl -fsS https://aitapp.cn/api/v1/downloads/macos/latest
 curl -I https://aitapp.cn/api/v1/downloads/macos
 curl -fsS https://aitapp.cn/api/v1/updates/macos/latest-mac.yml
