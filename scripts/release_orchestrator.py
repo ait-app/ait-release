@@ -110,6 +110,14 @@ def required_assets(plan):
     return (*release_assets(plan), f"Ait-{plan['version']}-linux-amd64.deb")
 
 
+def android_asset(plan):
+    return f"Ait-{plan['version']}-android.apk"
+
+
+# COS answers DownloadForbidden for APK/IPA on the bucket's default domain, so only storage is verified.
+ANDROID_PUBLIC_NOTE = "COS 默认域名禁止公开下载 APK（DownloadForbidden）；绑定自定义域名前只核对存储与 SHA-256 元数据，不报告公开可用。"
+
+
 def asset_fingerprint(release, names):
     result = {}
     for name in names:
@@ -499,6 +507,52 @@ def mirror_assets(directory, state, plan):
     save_state(directory, state)
 
 
+def mirror_android(directory, state, plan, github):
+    """Mirror the optional Google-signed APK; its failure never undoes the desktop release or COS beta."""
+    name = android_asset(plan)
+    expected = state.get("remote_assets", {}).get(name)
+    if expected is None:
+        state["android_cos"] = {"status": "absent",
+                                "note": "GitHub Release 没有 Android APK；仅稳定版在 Play 处理完成后附加。"}
+        save_state(directory, state)
+        return
+    try:
+        digest = expected.get("digest") or ""
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(f"{name} 缺少远端 SHA-256 digest。")
+        sha256 = digest.removeprefix("sha256:")
+        if sha256 != checksum_for((directory / "SHA256SUMS").read_text(), name):
+            raise ValueError(f"{name} 的远端摘要与 SHA256SUMS 不一致。")
+        path = directory / name
+
+        def valid(candidate):
+            if not candidate.is_file() or candidate.stat().st_size != expected["size"]:
+                return False
+            with candidate.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest() == sha256
+
+        if not valid(path):
+            with tempfile.TemporaryDirectory(dir=directory) as temporary:
+                github.download(plan["tag"], [name], Path(temporary))
+                if not valid(Path(temporary) / name):
+                    raise ValueError(f"下载的 {name} 与 GitHub digest 或大小不一致。")
+                if asset_fingerprint(github.release(plan["tag"]), [name]) != {name: expected}:
+                    raise ValueError(f"下载期间 GitHub 的 {name} 发生变化。")
+                os.replace(Path(temporary) / name, path)
+        upload = cos_upload.upload_plan(path, plan["version"], sha256, version_directory=True)
+        if upload["url"] != plan["cos_url"].rsplit("/", 1)[0] + "/" + name:
+            raise ValueError("COS 目标在运行期间发生变化。")
+        mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload,
+                                               public=False)
+        state["android_cos"] = {**{key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")},
+                                "public_download": "not-verified", "note": ANDROID_PUBLIC_NOTE}
+    except (OSError, ValueError) as error:
+        state["android_cos"] = {"status": "failed", "error": str(error),
+                                "note": "APK 镜像失败不影响 GitHub 正式版与 COS beta；修复后重跑同版本 run。"}
+        print(f"Android APK 未镜像到 COS：{error}", flush=True)
+    save_state(directory, state)
+
+
 def finalize_github(plan, directory, state, github):
     # This step only edits GitHub; COS beta/stable are independent distribution channels.
     current = github.release(plan["tag"])
@@ -529,6 +583,7 @@ def execute(args, github=None):
     manifest = macos_manifest.publish(directory, plan["version"], ROOT / ".env.cos", channel="beta")
     state["beta_delivery"] = {"status": "published-and-verified", "manifest": manifest,
                                "github_public": True, "stable_entries": "unchanged"}
+    mirror_android(directory, state, plan, github)
     state["phase"] = "release-complete"
     save_state(directory, state)
     return summary(state)

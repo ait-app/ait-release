@@ -132,6 +132,21 @@ class CosUploadTests(unittest.TestCase):
         self.assertTrue(client.upload_file.call_args.kwargs["EnableMD5"])
         public_check.assert_called_once_with(self.plan)
 
+    def test_storage_only_upload_skips_the_public_download_check(self):
+        client = Mock()
+        client.head_object.side_effect = [CosServiceError("HEAD", "not found", 404), self.headers]
+        with patch.object(cos, "check_public_url") as public_check:
+            result = cos.publish(client, CosServiceError, self.plan, public=False)
+        self.assertEqual(result["status"], "uploaded")
+        self.assertEqual(result["public_download"], "not-verified")
+        public_check.assert_not_called()
+
+    def test_storage_only_upload_still_rejects_wrong_metadata(self):
+        client = Mock()
+        client.head_object.side_effect = [CosServiceError("HEAD", "not found", 404), {**self.headers, "x-cos-meta-sha256": "other"}]
+        with self.assertRaises(ValueError):
+            cos.publish(client, CosServiceError, self.plan, public=False)
+
     def test_incorrect_uploaded_object_never_reports_success(self):
         client = Mock()
         client.head_object.side_effect = [CosServiceError("HEAD", "not found", 404), {**self.headers, "Content-Length": "1"}]

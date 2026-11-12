@@ -136,7 +136,9 @@ def check_public_url(plan):
         raise ValueError("COS 对象已存在，但公开下载检查无法连接；网络恢复后可重试。") from None
 
 
-def publish(client, service_error, plan):
+def publish(client, service_error, plan, public=True):
+    # public=False still verifies size and SHA-256 metadata; it only skips the anonymous download
+    # check, for file types the COS default domain refuses to serve (APK/IPA DownloadForbidden).
     params = {name: plan[name.lower()] for name in ("Bucket", "Key")}
     try:
         existing = client.head_object(**params)
@@ -159,8 +161,9 @@ def publish(client, service_error, plan):
         )
         require_same_object(client.head_object(**params), plan)
         status = "uploaded"
-    check_public_url(plan)
-    return {"status": status, **plan}
+    if public:
+        check_public_url(plan)
+    return {"status": status, "public_download": "verified" if public else "not-verified", **plan}
 
 
 def immutable_client(config, values, mutable_manifest=False):
@@ -189,7 +192,7 @@ def immutable_client(config, values, mutable_manifest=False):
     ), retry=3)
 
 
-def remote_operation(args, plan=None):
+def remote_operation(args, plan=None, *, public=True):
     config = target()
     values = read_credentials(args.env_file)
     client = immutable_client(config, values)
@@ -203,7 +206,7 @@ def remote_operation(args, plan=None):
             client.list_multipart_uploads(Bucket=config["bucket"], MaxUploads=1)
             return {"status": "read-access-ok", "bucket": config["bucket"], "region": config["region"],
                     "note": "已验证鉴权、桶配置与分块列表读取；上传权限需在实际上传时验证。"}
-        return publish(client, CosServiceError, plan)
+        return publish(client, CosServiceError, plan, public=public)
     except CosServiceError as error:
         raise ValueError(f"COS 请求失败：HTTP {error.get_status_code()}，{error.get_error_code()}，request_id={error.get_request_id()}。") from None
     except (CosClientError, RequestException):

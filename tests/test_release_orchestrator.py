@@ -49,13 +49,15 @@ def website_fixture(directory):
 
 
 class FakeGitHub:
-    def __init__(self, plan, events):
+    def __init__(self, plan, events, extra=()):
         self.events = events
         self.info = {"version": plan["version"], "releaseTag": plan["tag"], "sourceCommit": SHA,
                      "workflowCommit": SHA,
                      "workflowRunUrl": "https://github.com/ait-app/ait/actions/runs/123"}
         self.payloads = {name: f"verified {name}".encode() for name in release.mirrored_assets(plan)}
         self.payloads[f"Ait-{plan['version']}-linux-amd64.deb"] = b"verified linux installer"
+        for name in extra:
+            self.payloads[name] = f"verified {name}".encode()
         self.payloads["BUILD-INFO.json"] = (json.dumps(self.info, indent=2) + "\n").encode()
         updater = {"version": plan["version"], "releaseDate": "2026-10-18T00:00:00.000Z", "files": [
             {"url": name, "sha512": base64.b64encode(hashlib.sha512(body).digest()).decode(), "size": len(body)}
@@ -133,6 +135,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.tag_exists = False
         self.tag_commit = SHA
         self.fail_cos = False
+        self.fail_cos_names = set()
+        self.public_checks = {}
         self.fail_build = False
         self.fail_server_build = False
         self.fail_manifest = False
@@ -185,14 +189,15 @@ class ReleaseFlowTests(unittest.TestCase):
         else:
             state["website"] = {"base_commit": SHA, "files": website.prepare(directory, plan["version"], plan["cos_url"])}
 
-    def cos(self, args, plan=None):
+    def cos(self, args, plan=None, *, public=True):
         if args.command == "check":
             return {"status": "read-access-ok"}
         self.events.append("cos")
         self.uploads.append(Path(plan["file"]).name)
-        if self.fail_cos:
+        self.public_checks[Path(plan["file"]).name] = public
+        if self.fail_cos or Path(plan["file"]).name in self.fail_cos_names:
             raise ValueError("injected COS public verification failure")
-        return {"status": "uploaded", **plan}
+        return {"status": "uploaded", "public_download": "verified" if public else "not-verified", **plan}
 
     def manifest(self, directory, version, env_file, *, channel="latest"):
         self.events.append("manifest:" + channel)
@@ -463,6 +468,38 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.execute()["phase"], "release-complete")
         self.assertEqual(self.events.count("download"), 1)
         self.assertEqual(self.events.count("github-finalize"), 1)
+
+    def test_android_apk_is_mirrored_after_beta_without_a_public_download_claim(self):
+        apk = release.android_asset(self.plan)
+        self.github = FakeGitHub(self.plan, self.events, extra=(apk,))
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(self.uploads, [*release.mirrored_assets(self.plan), apk])
+        self.assertFalse(self.public_checks[apk])
+        self.assertTrue(all(self.public_checks[name] for name in release.mirrored_assets(self.plan)))
+        self.assertLess(self.events.index("manifest:beta"), len(self.events) - 1)
+        self.assertEqual(result["android_cos"]["status"], "uploaded")
+        self.assertEqual(result["android_cos"]["public_download"], "not-verified")
+        self.assertTrue(result["android_cos"]["url"].endswith(f"/v0.2.0/{apk}"))
+        self.assertEqual(result["android_cos"]["sha256"], hashlib.sha256(self.github.payloads[apk]).hexdigest())
+        self.assertEqual(self.execute()["android_cos"]["status"], "uploaded")
+        self.assertEqual(self.events.count("download"), 2)
+
+    def test_missing_android_apk_is_recorded_without_an_upload(self):
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(result["android_cos"]["status"], "absent")
+        self.assertNotIn(release.android_asset(self.plan), self.uploads)
+
+    def test_android_apk_failure_keeps_the_desktop_release_complete(self):
+        apk = release.android_asset(self.plan)
+        self.github = FakeGitHub(self.plan, self.events, extra=(apk,))
+        self.fail_cos_names = {apk}
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(result["beta_delivery"]["status"], "published-and-verified")
+        self.assertEqual(result["android_cos"]["status"], "failed")
+        self.assertIn("injected", result["android_cos"]["error"])
 
     def test_release_does_not_depend_on_website_or_server_repositories(self):
         original = self.git
