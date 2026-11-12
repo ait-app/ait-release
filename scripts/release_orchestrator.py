@@ -351,6 +351,30 @@ def summary(state):
     return value
 
 
+def migrate_legacy_cos_urls(state, plan):
+    """Records made before public_base_url name the same bucket keys on the COS default domain."""
+    target = cos_upload.target()
+    legacy, public = cos_upload.default_base(target) + "/", cos_upload.public_base(target) + "/"
+    recorded = state.get("cos_url", "")
+    if legacy == public or recorded == plan["cos_url"] or recorded.removeprefix(legacy) != plan["cos_url"].removeprefix(public) \
+            or not recorded.startswith(legacy):
+        return
+
+    def rewrite(value):
+        if isinstance(value, str):
+            return public + value.removeprefix(legacy) if value.startswith(legacy) else value
+        if isinstance(value, dict):
+            return {key: rewrite(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        return value
+
+    for key in ("cos_url", "cos", "macos_cos", "daemon_cos", "android_cos"):
+        if key in state:
+            state[key] = rewrite(state[key])
+    state["cos_url_migrated_from"] = legacy.rstrip("/")
+
+
 def prepare_artifacts(args, github=None, *, promotion=False):
     plan = release_plan(args.version, "stable" if promotion else "release")
     directory = ROOT / "artifacts/releases" / plan["tag"]
@@ -361,6 +385,7 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
     if getattr(args, "installers_only", False):
         raise ValueError("beta 分发需要完整必需产物，使用 --required-assets。")
+    migrate_legacy_cos_urls(state, plan)
     if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
         raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
     state.pop("finalize_command", None)

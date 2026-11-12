@@ -517,6 +517,33 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(result["android_cos"]["status"], "failed")
         self.assertIn("injected", result["android_cos"]["error"])
 
+    def test_records_from_the_cos_default_domain_migrate_to_the_public_domain(self):
+        self.execute()
+        path = self.root / "artifacts/releases/v0.2.0/state.json"
+        target = release.cos_upload.target()
+        legacy = release.cos_upload.default_base(target) + "/"
+        public = release.cos_upload.public_base(target) + "/"
+        self.assertNotEqual(legacy, public)
+        state = json.loads(path.read_text())
+        old = json.loads(json.dumps(state).replace(public, legacy))
+        path.write_text(json.dumps(old))
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(result["cos_url"], self.plan["cos_url"])
+        self.assertEqual(result["cos_url_migrated_from"], legacy.rstrip("/"))
+        self.assertNotIn(legacy, json.dumps({key: result[key] for key in ("cos", "macos_cos", "daemon_cos")}))
+
+    def test_records_for_another_cos_target_still_stop(self):
+        self.execute()
+        path = self.root / "artifacts/releases/v0.2.0/state.json"
+        target = release.cos_upload.target()
+        state = json.loads(path.read_text())
+        for url in (release.cos_upload.default_base(target) + "/v0.2.0/Ait-0.2.0-other.dmg",
+                    "https://example.invalid/v0.2.0/Ait-0.2.0-macos-arm64.dmg"):
+            path.write_text(json.dumps({**state, "cos_url": url}))
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "COS 目标不一致"):
+                self.execute()
+
     def test_release_does_not_depend_on_website_or_server_repositories(self):
         original = self.git
         def only_ait(directory, *args):
