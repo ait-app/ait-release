@@ -60,4 +60,4 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 
 版本目录文件同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。
 
-稳定版 GitHub Release 附带 `Ait-<version>-android.apk` 时，`run` 在更新 beta 清单后按 GitHub digest 与 `SHA256SUMS` 下载并上传到同一 `v<version>/`。COS 默认域名对 APK/IPA 返回 `DownloadForbidden`，因此 APK 只核对存储大小与 SHA-256 元数据，状态记录为 `public_download: not-verified`，绑定自定义域名前不报告公开可用，也不改名规避。缺少 APK 或 APK 镜像失败只记录在 `android_cos`，不影响 GitHub 正式版与 COS beta 完成。
+稳定版 GitHub Release 附带 `Ait-<version>-android.apk` 时，`run` 在更新 beta 清单后按 GitHub digest 与 `SHA256SUMS` 下载并上传到同一 `v<version>/`，经 `config/cos.json` 的 `public_base_url`（`https://download.aitapp.cn`）做匿名 HEAD 与单段 Range 校验。COS 默认域名拒绝公开下载 APK/IPA（`DownloadForbidden`），未配置自定义域名时只核对存储大小与 SHA-256 元数据并记为 `public_download: not-verified`，不改名规避。缺少 APK 或 APK 镜像失败只记录在 `android_cos`，不影响 GitHub 正式版与 COS beta 完成。所有公开链接（版本目录、清单、官网与服务端入口）使用 `public_base_url`。

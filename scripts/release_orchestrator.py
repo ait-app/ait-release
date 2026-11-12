@@ -64,13 +64,13 @@ def release_plan(version, workflow="release"):
     asset = f"Ait-{version}-macos-arm64.dmg"
     if target["key_prefix"]:
         raise ValueError("macOS 更新路由要求 config/cos.json 的 key_prefix 为空。")
-    base = f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/v{version}/"
+    base = f"{cos_upload.public_base(target)}/v{version}/"
     daemons = website.daemon_assets(version)
     plan = {
         "version": version, "tag": f"v{version}", "repository": REPOSITORY, "asset": asset,
         "daemon_assets": daemons, "daemon_cos_urls": {name: base + name for name in daemons},
         "macos_assets": macos_manifest.assets(version),
-        "manifest_url": f"https://{target['bucket']}.cos.{target['region']}.myqcloud.com/latest-macos.json",
+        "manifest_url": f"{cos_upload.public_base(target)}/latest-macos.json",
         "config_file": str(ROOT / "config.toml"),
         "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
         "server_directory": str(workspaces["ait-server"]),
@@ -114,8 +114,8 @@ def android_asset(plan):
     return f"Ait-{plan['version']}-android.apk"
 
 
-# COS answers DownloadForbidden for APK/IPA on the bucket's default domain, so only storage is verified.
-ANDROID_PUBLIC_NOTE = "COS 默认域名禁止公开下载 APK（DownloadForbidden）；绑定自定义域名前只核对存储与 SHA-256 元数据，不报告公开可用。"
+# COS refuses APK/IPA on the bucket's default domain; the configured custom domain serves them.
+ANDROID_PUBLIC_NOTE = "COS 默认域名禁止公开下载 APK（DownloadForbidden）；未配置 public_base_url 时只核对存储与 SHA-256 元数据。"
 
 
 def asset_fingerprint(release, names):
@@ -542,10 +542,13 @@ def mirror_android(directory, state, plan, github):
         upload = cos_upload.upload_plan(path, plan["version"], sha256, version_directory=True)
         if upload["url"] != plan["cos_url"].rsplit("/", 1)[0] + "/" + name:
             raise ValueError("COS 目标在运行期间发生变化。")
+        public = "public_base_url" in cos_upload.target()
         mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload,
-                                               public=False)
+                                               public=public)
         state["android_cos"] = {**{key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")},
-                                "public_download": "not-verified", "note": ANDROID_PUBLIC_NOTE}
+                                "public_download": "verified" if public else "not-verified"}
+        if not public:
+            state["android_cos"]["note"] = ANDROID_PUBLIC_NOTE
     except (OSError, ValueError) as error:
         state["android_cos"] = {"status": "failed", "error": str(error),
                                 "note": "APK 镜像失败不影响 GitHub 正式版与 COS beta；修复后重跑同版本 run。"}
