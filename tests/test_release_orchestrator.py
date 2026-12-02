@@ -867,6 +867,68 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(unrelated.read_text(), "keep this")
 
 
+class GitHubRetryTests(unittest.TestCase):
+    def call(self, results, action):
+        with patch.object(release, "command", side_effect=results) as command, \
+             patch.object(release.time, "sleep") as sleep:
+            try:
+                return action(release.GitHub()), None, command, sleep
+            except ValueError as error:
+                return None, str(error), command, sleep
+
+    @staticmethod
+    def result(stdout="", returncode=0, stderr=""):
+        return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+    def test_api_retries_empty_or_non_json_output_then_succeeds(self):
+        for stdout, code in (("", 1), ("<html>502</html>", 1), ("", 0)):
+            value, error, command, sleep = self.call(
+                [self.result(stdout, code), self.result('{"id": 1}')], lambda github: github.api("releases/latest"))
+            self.assertEqual((value, error, command.call_count), ({"id": 1}, None, 2))
+            sleep.assert_called_once_with(1)
+
+    def test_api_stops_after_bounded_attempts_with_readable_error(self):
+        _, error, command, sleep = self.call(
+            [self.result(returncode=1, stderr="connection reset")] * 4, lambda github: github.api("releases/latest"))
+        self.assertRegex(error, "未返回 JSON.*已尝试 4 次（重试 3 次）.*网络和 gh 登录")
+        self.assertIn("connection reset", error)
+        self.assertEqual(command.call_count, 4)
+        self.assertEqual([item.args[0] for item in sleep.call_args_list], [1, 2, 4])
+
+    def test_api_real_error_fails_immediately(self):
+        _, error, command, sleep = self.call(
+            [self.result('{"status": "500", "message": "Server Error"}', 1)],
+            lambda github: github.api("releases/latest", missing=True))
+        self.assertEqual(error, "GitHub API 请求失败：500 Server Error")
+        self.assertEqual(command.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_api_missing_404_returns_none_even_after_a_retry(self):
+        not_found = self.result('{"status": "404", "message": "Not Found"}', 1)
+        value, error, command, _ = self.call(
+            [self.result(returncode=1), not_found], lambda github: github.api("releases/latest", missing=True))
+        self.assertEqual((value, error, command.call_count), (None, None, 2))
+        _, error, command, sleep = self.call([not_found], lambda github: github.api("releases/latest"))
+        self.assertIn("404 Not Found", error)
+        sleep.assert_not_called()
+
+    def test_download_retries_and_overwrites_partial_files(self):
+        _, error, command, sleep = self.call(
+            [self.result(returncode=1), self.result()],
+            lambda github: github.download("v0.2.0", ["SHA256SUMS"], Path("staging")))
+        self.assertIsNone(error)
+        self.assertEqual(command.call_count, 2)
+        self.assertIn("--clobber", command.call_args.args[0])
+        sleep.assert_called_once_with(1)
+
+    def test_download_stops_after_bounded_attempts_with_readable_error(self):
+        _, error, command, _ = self.call(
+            [self.result(returncode=1, stderr="timeout")] * 4,
+            lambda github: github.download("v0.2.0", ["SHA256SUMS"], Path("staging")))
+        self.assertRegex(error, "下载失败.*已尝试 4 次（重试 3 次）.*网络和 gh 登录")
+        self.assertIn("timeout", error)
+        self.assertEqual(command.call_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
