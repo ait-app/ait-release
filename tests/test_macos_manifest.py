@@ -13,7 +13,9 @@ import cos_upload as cos
 import macos_manifest as manifest
 
 
-class MacosManifestTests(unittest.TestCase):
+class ManifestFixture(unittest.TestCase):
+    """A real builder updater and SHA256SUMS for four local macOS files."""
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -36,6 +38,8 @@ class MacosManifestTests(unittest.TestCase):
         names = [*manifest.assets("0.1.8"), "latest-mac.yml"]
         (self.directory / "SHA256SUMS").write_text("".join(f"{hashlib.sha256((self.directory/name).read_bytes()).hexdigest()}  {name}\n" for name in names))
 
+
+class MacosManifestTests(ManifestFixture):
     def test_real_builder_fields_paths_and_existing_channels_are_preserved(self):
         old = {"version": "0.1.7", "macos": {"extra": "retain"}, "channels": {"beta": {"version": "0.1.9-beta.1"}, "latest": {"releaseNotes": "retained notes", "rolloutHours": 2}}, "custom": True}
         before = copy.deepcopy(old)
@@ -163,6 +167,80 @@ class MacosManifestTests(unittest.TestCase):
         self.assertEqual(args["Metadata"]["x-cos-meta-update-channel"], "beta")
         self.assertEqual(result["channel"], "beta")
         self.assertEqual(result["stable_version"], "0.1.7")
+
+
+class RemoteManifestTests(ManifestFixture):
+    """Objects mirrored by the ait release workflow: only latest-mac.yml and SHA256SUMS are local."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote = {name: {"status": "verified", **{key: plan[key] for key in ("key", "url", "size", "sha256")}}
+                       for name, plan in self.verified.items()}
+        for name in manifest.assets("0.1.8"):
+            (self.directory / name).unlink()
+
+    def public(self, value):
+        body = json.dumps(value).encode()
+        response = Mock(status=200)
+        response.read.return_value = body
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        return patch.object(manifest, "urlopen", return_value=response)
+
+    def beta_manifest(self, beta):
+        return {"version": "0.1.7", "macos": {"cos_url": "cos", "github_url": "github"},
+                "channels": {"latest": {"version": "0.1.7"}, "beta": beta}}
+
+    def test_beta_channel_matching_the_updater_is_verified_without_installers(self):
+        expected = manifest.channel_info(self.directory, "0.1.8", self.remote, hash_files=False)
+        with self.public(self.beta_manifest({**expected, "carried": "over"})):
+            result = manifest.verify_beta(self.directory, "0.1.8", self.remote)
+        self.assertEqual(result["status"], "published-and-verified")
+        self.assertEqual((result["beta"], result["stable"]), ("0.1.8", "0.1.7"))
+        self.assertEqual(expected["files"][0]["url"], "files/v0.1.8/" + self.info["files"][0]["url"])
+
+    def test_stale_or_mismatched_beta_channel_fails_and_newer_is_superseded(self):
+        expected = manifest.channel_info(self.directory, "0.1.8", self.remote, hash_files=False)
+        for beta, pattern in (({"version": "0.1.7"}, "尚未指向"), ({}, "尚未指向"),
+                              ({**expected, "sha512": "other"}, "sha512"),
+                              ({**expected, "files": expected["files"][:1]}, "files")):
+            with self.subTest(beta=beta), self.public(self.beta_manifest(beta)), self.assertRaisesRegex(ValueError, pattern):
+                manifest.verify_beta(self.directory, "0.1.8", self.remote)
+        with self.public(self.beta_manifest({"version": "0.1.9"})):
+            self.assertEqual(manifest.verify_beta(self.directory, "0.1.8", self.remote)["status"], "superseded")
+
+    def test_remote_plans_require_checksums_and_an_intact_updater(self):
+        self.assertEqual(manifest.remote_plans(self.directory, "0.1.8", self.remote)[manifest.assets("0.1.8")[0]]["url"],
+                         self.remote[manifest.assets("0.1.8")[0]]["url"])
+        wrong = copy.deepcopy(self.remote)
+        wrong[manifest.assets("0.1.8")[1]]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "COS 核验记录"):
+            manifest.remote_plans(self.directory, "0.1.8", wrong)
+        (self.directory / "latest-mac.yml").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "校验和"):
+            manifest.remote_plans(self.directory, "0.1.8", self.remote)
+
+    def test_stable_publication_from_remote_objects_rechecks_them_first(self):
+        events = []
+        client = Mock()
+        client.put_object.side_effect = lambda **kw: events.append("put-manifest")
+        def head(**kw):
+            body = client.put_object.call_args.kwargs["Body"]
+            return {"Content-Length": str(len(body)), "x-cos-meta-sha256": hashlib.sha256(body).hexdigest()}
+        client.head_object.side_effect = head
+        with patch.object(cos, "ROOT", self.directory), \
+             patch.object(cos, "check_public_url", side_effect=lambda p: events.append(p["key"])), \
+             patch.object(cos, "read_credentials", return_value={}), \
+             patch.object(cos, "immutable_client", return_value=client), \
+             patch.object(manifest, "read_current", return_value=self.beta_manifest({"version": "0.1.8"})), \
+             patch.object(manifest, "check_public"):
+            result = manifest.publish(self.directory, "0.1.8", self.directory / ".env.cos", verified=self.remote)
+        self.assertEqual(events, [*(f"v0.1.8/{name}" for name in manifest.assets("0.1.8")), "put-manifest"])
+        body = json.loads(client.put_object.call_args.kwargs["Body"])
+        self.assertEqual(body["version"], "0.1.8")
+        self.assertEqual(body["channels"]["latest"]["sha512"], self.info["sha512"])
+        self.assertTrue(body["macos"]["cos_url"].endswith("/v0.1.8/Ait-0.1.8-macos-arm64.dmg"))
+        self.assertEqual(result["channel"], "latest")
 
 
 if __name__ == "__main__":

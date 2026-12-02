@@ -1,4 +1,4 @@
-"""Promote existing release artifacts to COS stable and production downloads."""
+"""Promote the CI-mirrored release on COS to the stable channel and production downloads."""
 
 from pathlib import Path
 
@@ -12,6 +12,10 @@ def execute(args, github=None):
     plan, directory, state, ready, github = release.prepare_artifacts(args, github, promotion=True)
     if ready.get("draft") or ready.get("prerelease") or not ready.get("published_at"):
         raise ValueError("COS 稳定推广要求已公开的 GitHub 正式 Release；请先执行 release run。")
+    # The stable channel reuses latest-mac.yml's sha512 without local installers; a verified beta channel
+    # means CI (or the legacy run) already checked those values against the real files.
+    if state.get("beta_delivery", {}).get("status") not in ("published-and-verified", "superseded"):
+        raise ValueError("COS 稳定推广要求 release run 已核验本版 COS beta；请先完成 release run。")
     web, server = (Path(plan[key]) for key in ("website_directory", "server_directory"))
     for name, path in (("ait-web", web), ("ait-server", server)):
         if release.git(path, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != release.REPOS[name]:
@@ -30,8 +34,15 @@ def execute(args, github=None):
         raise ValueError("GitHub 正式 Release 状态发生变化，停止 COS 稳定推广。")
     state["phase"] = "stable-artifacts-verified"
     release.save_state(directory, state)
-    release.mirror_assets(directory, state, plan)
-    state["macos_manifest"] = release.macos_manifest.publish(directory, plan["version"], release.ROOT / ".env.cos", channel="latest")
+    # The ait release workflow mirrored these files; promotion only rechecks them before the pointer.
+    verified = release.verify_cos_objects(directory, state, plan)
+    # CI's cos-beta job also rewrites latest-macos.json, without sharing our lock.
+    active = github.active_release_runs()
+    if active:
+        raise ValueError("ait release.yml 仍有运行中的构建，其 cos-beta 作业可能同时改写 latest-macos.json；"
+                         f"等待其结束后重跑 promote：{', '.join(run.get('html_url', str(run.get('id'))) for run in active)}")
+    state["macos_manifest"] = release.macos_manifest.publish(directory, plan["version"], release.ROOT / ".env.cos",
+                                                             channel="latest", verified=verified)
     state["phase"] = "stable-manifest-verified"
     release.save_state(directory, state)
 
@@ -60,7 +71,8 @@ def execute(args, github=None):
     promotion["website"] = release_delivery.publish_website(web, directory, state, plan, args, checkpoint)
     state["phase"] = "stable-website-deployed"
     checkpoint()
-    promotion["server"] = release_delivery.verify_server(server, directory, plan, args)
+    sizes = {name: state["remote_assets"][name]["size"] for name in plan["macos_assets"]}
+    promotion["server"] = release_delivery.verify_server(server, directory, plan, args, sizes)
     promotion["status"] = "complete"
     state["phase"] = "stable-complete"
     checkpoint()

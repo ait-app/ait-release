@@ -40,8 +40,8 @@ class DeliveryTests(unittest.TestCase):
         self.manifest = {"version": "0.2.0", "macos": {"cos_url": self.plan["cos_url"], "github_url": "https://github/stable.dmg"},
                          "channels": {"latest": {"version": "0.2.0", "files": []}}}
         (self.root / "latest-macos.json").write_text(json.dumps(self.manifest))
-        for name in self.plan["macos_assets"]:
-            (self.root / name).write_bytes(b"xyz")
+        # Installers are not kept locally; the GitHub asset sizes stand in for them.
+        self.sizes = {name: 3 for name in self.plan["macos_assets"]}
         self.requests = []
 
     def request(self, url, **kwargs):
@@ -67,7 +67,7 @@ class DeliveryTests(unittest.TestCase):
         with patch.object(delivery, "request", side_effect=self.request), \
              patch.object(delivery.server_download, "mode", return_value="manifest-api"), \
              patch.object(delivery, "git", return_value="a" * 40):
-            result = delivery.verify_server(self.root, self.root, self.plan, self.args)
+            result = delivery.verify_server(self.root, self.root, self.plan, self.args, self.sizes)
         self.assertTrue(result["verified"])
         self.assertEqual(len([r for r in self.requests if r[1].get("ranged")]), 4)
         self.assertTrue(any(url.endswith("LoginView-release.js") for url, _ in self.requests))
@@ -86,7 +86,7 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(broken=broken), patch.object(delivery, "request", side_effect=request), \
                  patch.object(delivery.server_download, "mode", return_value="manifest-api"), \
                  patch.object(delivery, "wait", side_effect=lambda check, args: check()):
-                self.assertIsNone(delivery.verify_server(self.root, self.root, self.plan, self.args))
+                self.assertIsNone(delivery.verify_server(self.root, self.root, self.plan, self.args, self.sizes))
 
     def test_wait_timeout_does_not_report_success(self):
         with patch.object(delivery.time, "monotonic", side_effect=[0, 0, 2]), \

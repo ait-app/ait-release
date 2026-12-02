@@ -130,22 +130,30 @@ def require_same_object(headers, plan):
 
 
 def check_public_url(plan):
+    # Without a local "file" (objects the ait release workflow mirrored), the size and SHA-256
+    # metadata stand in for the byte comparison; the Range response must still be one byte.
+    name = plan["key"].rsplit("/", 1)[-1]
     request = urllib.request.Request(plan["url"], method="HEAD")
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             if response.status != 200:
-                raise ValueError("COS 对象已存在，但匿名 HEAD 未返回 200；请检查下载权限。")
+                raise ValueError(f"COS 对象 {name} 的匿名 HEAD 未返回 200；请检查下载权限。")
             require_same_object(dict(response.headers), plan)
         request = urllib.request.Request(plan["url"], headers={"Range": "bytes=0-0"})
         with urllib.request.urlopen(request, timeout=30) as response:
-            with Path(plan["file"]).open("rb") as local:
-                first_byte = local.read(1)
-            if response.status != 206 or response.headers.get("Content-Range") != f"bytes 0-0/{plan['size']}" or response.read(2) != first_byte:
-                raise ValueError("COS 匿名单段 Range 下载校验失败。")
+            served = response.read(2)
+            if plan.get("file"):
+                with Path(plan["file"]).open("rb") as local:
+                    expected = local.read(1)
+            else:
+                expected = served[:1]
+            if (response.status != 206 or response.headers.get("Content-Range") != f"bytes 0-0/{plan['size']}"
+                    or len(served) != 1 or served != expected):
+                raise ValueError(f"COS 对象 {name} 的匿名单段 Range 下载校验失败。")
     except urllib.error.HTTPError as error:
-        raise ValueError(f"COS 对象已存在，但公开下载检查失败（HTTP {error.code}）；请检查下载权限后重试。") from None
+        raise ValueError(f"COS 对象 {name} 的公开下载检查失败（HTTP {error.code}）；请检查对象与下载权限后重试。") from None
     except urllib.error.URLError:
-        raise ValueError("COS 对象已存在，但公开下载检查无法连接；网络恢复后可重试。") from None
+        raise ValueError(f"COS 对象 {name} 的公开下载检查无法连接；网络恢复后可重试。") from None
 
 
 def publish(client, service_error, plan, public=True):
