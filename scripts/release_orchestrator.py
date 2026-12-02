@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Publish GitHub Release/Latest and COS beta; promote COS stable separately."""
+"""Verify the CI-built release and its COS beta mirror, publish GitHub Release/Latest; promote COS stable separately.
+
+ait's release.yml mirrors the Release to COS and moves channels.beta itself (cos-beta job), so this
+orchestrator never downloads installers or archives: it checks GitHub digests and public COS objects."""
 
 import argparse
 import fcntl
@@ -8,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,10 @@ from workspace_config import load_workspaces
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "ait-app/ait"
 WORKFLOW = ".github/workflows/release.yml"
+# The release.yml job that mirrors the Release to COS and updates channels.beta.
+COS_JOB = "Mirror Release to COS and update beta channel"
+# Small files read locally: checksums, build source and updater metadata. Installers stay remote.
+METADATA = ("latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
 REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web",
          "ait-server": "https://cnb.cool/ait-app/ait-server"}
 
@@ -77,8 +83,9 @@ def release_plan(version, workflow="release"):
         "cos_url": base + asset,
         "workflow": workflow,
         "steps": {
-            "release": ["prepare-github-draft", "download-and-verify-assets", "finalize-github-release-and-latest",
-                        "upload-and-verify-cos", "publish-and-verify-beta-manifest", "release-complete"],
+            "release": ["push-tag-and-wait-for-release-workflow-with-cos-beta", "verify-github-asset-digests",
+                        "finalize-github-release-and-latest", "verify-ci-cos-mirror-and-beta-manifest",
+                        "release-complete"],
             "stable": ["verify-existing-release", "verify-cos", "publish-stable-manifest",
                        "update-and-verify-downloads", "merge-and-deploy-website", "verify-production-entries"],
         }[workflow],
@@ -103,19 +110,11 @@ def mirrored_assets(plan):
 
 
 def release_assets(plan):
-    return (*mirrored_assets(plan), "latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
-
-
-def required_assets(plan):
-    return (*release_assets(plan), f"Ait-{plan['version']}-linux-amd64.deb")
+    return (*mirrored_assets(plan), *METADATA)
 
 
 def android_asset(plan):
     return f"Ait-{plan['version']}-android.apk"
-
-
-# COS refuses APK/IPA on the bucket's default domain; the configured custom domain serves them.
-ANDROID_PUBLIC_NOTE = "COS 默认域名禁止公开下载 APK（DownloadForbidden）；未配置 public_base_url 时只核对存储与 SHA-256 元数据。"
 
 
 def asset_fingerprint(release, names):
@@ -138,28 +137,6 @@ def checksum_for(text, filename):
     if len(matches) != 1:
         raise ValueError(f"SHA256SUMS 必须包含且仅包含一项 {filename}。")
     return matches[0]
-
-
-def verify_download(directory, plan, fingerprint, source_commit):
-    sums = (directory / "SHA256SUMS").read_text()
-    for name in fingerprint:
-        if name == "SHA256SUMS":
-            continue
-        with (directory / name).open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        if actual != checksum_for(sums, name):
-            raise ValueError(f"GitHub 附件 SHA-256 校验失败：{name}")
-    for name, expected in fingerprint.items():
-        if (directory / name).stat().st_size != expected["size"]:
-            raise ValueError(f"GitHub 附件大小变化：{name}")
-        if expected.get("digest"):
-            with (directory / name).open("rb") as stream:
-                actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-            if actual != expected["digest"]:
-                raise ValueError(f"GitHub API digest 校验失败：{name}")
-    info = json.loads((directory / "BUILD-INFO.json").read_text())
-    validate_build_info(info, plan, source_commit)
-    return {name: checksum_for(sums, name) for name in mirrored_assets(plan)}
 
 
 def validate_build_info(info, plan, source_commit):
@@ -212,6 +189,23 @@ class GitHub:
             if website.stable_version(tag) > website.stable_version(version):
                 raise ValueError("GitHub 已有更新的正式版，停止将 Latest 回退到旧版本。")
         return latest
+
+    def cos_job(self, run):
+        """The cos-beta job of the run's latest attempt; it may fail without failing the run."""
+        jobs = self.api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs", [])
+        matching = [job for job in jobs if job.get("name") == COS_JOB]
+        if not matching:
+            return {"status": "absent", "note": "该构建的 release.yml 没有 cos-beta 作业。"}
+        job = matching[0]
+        return {"id": job["id"], "status": job["status"], "conclusion": job.get("conclusion"),
+                "url": job.get("html_url"), "run_attempt": run.get("run_attempt")}
+
+    def active_release_runs(self):
+        """release.yml runs that may still write latest-macos.json from their cos-beta job."""
+        runs = []
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            runs += self.api(f"actions/workflows/release.yml/runs?status={status}&per_page=100").get("workflow_runs", [])
+        return runs
 
     def download(self, tag, names, directory):
         arguments = ["gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", str(directory)]
@@ -332,7 +326,7 @@ def summary(state):
     value["awaiting_confirmation"] = False
     if state.get("awaiting_confirmation"):
         value["legacy_state_note"] = "旧记录停在 Draft；run 自动完成 GitHub 正式版/Latest 和 COS beta。"
-    value["resume_command"] = f"./scripts/release run {state['version']} --required-assets"
+    value["resume_command"] = f"./scripts/release run {state['version']}"
     value["promote_command"] = f"./scripts/release promote {state['version']}"
     if state.get("rebuild"):
         options = f" --source-commit {state['source_commit']} --resume-rebuild"
@@ -383,8 +377,6 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     if promotion and not state_path.exists():
         raise ValueError("要求已有发布记录；请先运行 release run 准备本次发布。")
     state = json.loads(state_path.read_text()) if state_path.exists() else {"tag": plan["tag"], "version": plan["version"], "phase": "pending", "cos_url": plan["cos_url"]}
-    if getattr(args, "installers_only", False):
-        raise ValueError("beta 分发需要完整必需产物，使用 --required-assets。")
     migrate_legacy_cos_urls(state, plan)
     if (state["tag"], state["version"], state["cos_url"]) != (plan["tag"], plan["version"], plan["cos_url"]):
         raise ValueError("已有编排记录与本次版本或 COS 目标不一致。")
@@ -400,7 +392,8 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     if git(ait, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("ait 存在未提交改动，请先准备并合入本次发布源码。")
     command(["gh", "auth", "status"])
-    cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
+    if promotion:  # Only promotion writes to COS (the stable manifest); run reads public objects.
+        cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
     github = github or GitHub()
     if not promotion:
         github.require_latest(plan["version"])
@@ -440,60 +433,24 @@ def prepare_artifacts(args, github=None, *, promotion=False):
                                      rebuild=rebuilt)
     if rebuilt and run.get("event") != "workflow_dispatch":
         raise ValueError("重建恢复只接受来源校验通过的手动 Release 构建。")
-    names = required_assets(plan)
+    names = release_assets(plan)
     fingerprint = asset_fingerprint(release, names)
-    if state.get("assets") is not None and state["assets"] != fingerprint:
-        previous = state["assets"]
-        if (set(previous) < set(fingerprint)
-                and all(fingerprint[name] == expected for name, expected in previous.items())):
-            state["previous_installer_assets"] = previous
-        else:
-            raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
-    state["local_download_scope"] = "desktop-cos-required"
-    state.pop("pending_cos_artifact_source", None)
+    previous = state.get("assets")
+    # Older records also fingerprinted a Linux DEB; compare the assets both records name.
+    if previous is not None and any(previous[name] != fingerprint[name] for name in set(previous) & set(fingerprint)):
+        raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
+    for key in ("local_download_scope", "pending_cos_artifact_source", "previous_installer_assets"):
+        state.pop(key, None)
     state.update(phase="github-draft" if release.get("draft") else "github-published",
                  release_url=release["html_url"], assets=fingerprint,
                  github_release={"draft": release.get("draft"), "published_at": release.get("published_at")})
     write_json(state_path, state)
 
-    print("核对本次安装文件、独立 daemon 归档、SHA256SUMS 和 BUILD-INFO.json。", flush=True)
-    try:
-        if not all(re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or "") for item in fingerprint.values()):
-            raise ValueError("附件缺少远端 SHA-256 digest，本次重新下载。")
-        digests = verify_download(directory, plan, fingerprint, source)
-    except (OSError, ValueError):
-        with tempfile.TemporaryDirectory(dir=directory) as temporary:
-            staging = Path(temporary)
-            missing = []
-            for name in names:
-                cached = directory / name
-                expected = fingerprint[name]
-                valid = cached.is_file() and cached.stat().st_size == expected["size"]
-                if valid:
-                    with cached.open("rb") as stream:
-                        valid = expected.get("digest") == "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-                if valid:
-                    shutil.copy2(cached, staging / name)
-                else:
-                    missing.append(name)
-            if missing:
-                github.download(plan["tag"], missing, staging)
-            digests = verify_download(staging, plan, fingerprint, source)
-            if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
-                raise ValueError("下载期间 GitHub 附件发生变化，已停止上传。")
-            for name in names:
-                os.replace(staging / name, directory / name)
-    else:
-        if asset_fingerprint(github.release(plan["tag"]), names) != fingerprint:
-            raise ValueError("复核缓存期间 GitHub 附件发生变化，已停止上传。")
-        print("本地文件与当前 Release 的摘要、大小及来源一致，复用已校验产物。", flush=True)
-    state.update(phase="download-verified", sha256=digests[plan["asset"]], checksums=digests)
-    write_json(state_path, state)
-
+    print("用 GitHub digest 核对全部附件与 SHA256SUMS；只读取校验和、构建来源与更新元数据。", flush=True)
+    digests = verify_remote_assets(github, plan, directory, fingerprint, source)
     ready = github.release(plan["tag"])
     if ready is None or asset_fingerprint(ready, names) != fingerprint:
-        raise ValueError("发布前 GitHub 附件发生变化，请核对 Release。")
-    # Every checksum-listed official asset is checked, even when not downloaded.
+        raise ValueError("核对期间 GitHub 附件发生变化，请核对 Release。")
     sums = (directory / "SHA256SUMS").read_text()
     remote_names = [line.split("  ", 1)[1] for line in sums.splitlines() if re.fullmatch(r"[0-9a-fA-F]{64}  .+", line)]
     remote_names.append("SHA256SUMS")
@@ -501,11 +458,12 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     for name, item in remote.items():
         expected = (hashlib.sha256((directory / name).read_bytes()).hexdigest() if name == "SHA256SUMS"
                     else checksum_for(sums, name))
-        if (name not in names and not item.get("digest")) or (item.get("digest") and item["digest"] != "sha256:" + expected):
+        if item.get("digest") != "sha256:" + expected:
             raise ValueError(f"远端附件摘要与 SHA256SUMS 不一致：{name}")
     if state.get("remote_assets") is not None and state["remote_assets"] != remote:
         raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
-    state["remote_assets"] = remote
+    state.update(phase="assets-verified", sha256=digests[plan["asset"]], checksums=digests, remote_assets=remote)
+    state["ci_cos_beta"] = github.cos_job(run)
     state["awaiting_confirmation"] = False
     state["github_release"] = {"draft": ready.get("draft"), "prerelease": ready.get("prerelease", False),
                                "published_at": ready.get("published_at")}
@@ -518,66 +476,79 @@ def save_state(directory, state):
     write_json(directory / "report.json", summary(state))
 
 
-def mirror_assets(directory, state, plan):
-    mirrors = {}
+def verify_remote_assets(github, plan, directory, fingerprint, source_commit):
+    """Check assets by GitHub's server-side digests; only the small metadata files are fetched."""
+    for name, item in fingerprint.items():
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or ""):
+            raise ValueError(f"GitHub 附件缺少 SHA-256 digest，无法免下载核验：{name}")
+    with tempfile.TemporaryDirectory(dir=directory) as temporary:
+        staging = Path(temporary)
+        github.download(plan["tag"], list(METADATA), staging)
+        for name in METADATA:
+            path = staging / name
+            with path.open("rb") as stream:
+                actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+            if path.stat().st_size != fingerprint[name]["size"] or actual != fingerprint[name]["digest"]:
+                raise ValueError(f"GitHub 元数据文件与 API digest 或大小不一致：{name}")
+        for name in METADATA:
+            os.replace(staging / name, directory / name)
+    sums = (directory / "SHA256SUMS").read_text()
+    for name, item in fingerprint.items():
+        if name != "SHA256SUMS" and item["digest"] != "sha256:" + checksum_for(sums, name):
+            raise ValueError(f"GitHub 附件 SHA-256 校验失败：{name}")
+    validate_build_info(json.loads((directory / "BUILD-INFO.json").read_text()), plan, source_commit)
+    return {name: checksum_for(sums, name) for name in mirrored_assets(plan)}
+
+
+def cos_object(plan, state, name, sha256=None):
+    return {"key": f"v{plan['version']}/{name}", "url": plan["cos_url"].rsplit("/", 1)[0] + "/" + name,
+            "size": state["remote_assets"][name]["size"],
+            "sha256": sha256 or state["remote_assets"][name]["digest"].removeprefix("sha256:")}
+
+
+def cos_job_hint(state):
+    job = state.get("ci_cos_beta") or {}
+    run = (state.get("workflow") or {}).get("id")
+    if job.get("id") and run:
+        return (f"cos-beta 作业：{job.get('conclusion') or job.get('status')} {job.get('url')}。"
+                f"修复后执行 gh run rerun {run} --job {job['id']} --repo {REPOSITORY}，再重跑同版本 run。")
+    # Never suggest dispatching the same tag again: that resubmits mobile builds and clobbers the Release assets.
+    return ("该构建没有可重跑的 cos-beta 作业；由维护者按 docs/macos-updates.md 的手工兜底下载本版文件，"
+            "用 ./scripts/cos upload --version-directory 与 publish-macos --channel beta 补齐后，再重跑同版本 run。")
+
+
+def verify_cos_objects(directory, state, plan):
+    """Check the CI mirror from outside: anonymous HEAD/Range, size and SHA-256 equal the GitHub assets."""
+    verified = {}
     for name in mirrored_assets(plan):
-        upload = cos_upload.upload_plan(directory / name, plan["version"], state["checksums"][name], version_directory=True)
-        if upload["url"] != plan["cos_url"].rsplit("/", 1)[0] + "/" + name:
-            raise ValueError("COS 目标在运行期间发生变化。")
-        mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload)
-        mirrors[name] = {key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")}
-    state.update(cos=mirrors[plan["asset"]],
-                 macos_cos={name: mirrors[name] for name in plan["macos_assets"]},
-                 daemon_cos={name: mirrors[name] for name in plan["daemon_assets"]})
+        item = cos_object(plan, state, name, state["checksums"][name])
+        try:
+            cos_upload.check_public_url(item)
+        except ValueError as error:
+            raise ValueError(f"{error}\n{cos_job_hint(state)}") from None
+        verified[name] = {"status": "verified", **item}
+    state.update(cos=verified[plan["asset"]],
+                 macos_cos={name: verified[name] for name in plan["macos_assets"]},
+                 daemon_cos={name: verified[name] for name in plan["daemon_assets"]})
     save_state(directory, state)
+    return verified
 
 
-def mirror_android(directory, state, plan, github):
-    """Mirror the optional Google-signed APK; its failure never undoes the desktop release or COS beta."""
+def verify_android(directory, state, plan):
+    """The CI mirrors the optional Google-signed APK last; its absence never undoes the desktop release."""
     name = android_asset(plan)
-    expected = state.get("remote_assets", {}).get(name)
-    if expected is None:
+    if name not in state.get("remote_assets", {}):
         state["android_cos"] = {"status": "absent",
                                 "note": "GitHub Release 没有 Android APK；仅稳定版在 Play 处理完成后附加。"}
-        save_state(directory, state)
-        return
-    try:
-        digest = expected.get("digest") or ""
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-            raise ValueError(f"{name} 缺少远端 SHA-256 digest。")
-        sha256 = digest.removeprefix("sha256:")
-        if sha256 != checksum_for((directory / "SHA256SUMS").read_text(), name):
-            raise ValueError(f"{name} 的远端摘要与 SHA256SUMS 不一致。")
-        path = directory / name
-
-        def valid(candidate):
-            if not candidate.is_file() or candidate.stat().st_size != expected["size"]:
-                return False
-            with candidate.open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").hexdigest() == sha256
-
-        if not valid(path):
-            with tempfile.TemporaryDirectory(dir=directory) as temporary:
-                github.download(plan["tag"], [name], Path(temporary))
-                if not valid(Path(temporary) / name):
-                    raise ValueError(f"下载的 {name} 与 GitHub digest 或大小不一致。")
-                if asset_fingerprint(github.release(plan["tag"]), [name]) != {name: expected}:
-                    raise ValueError(f"下载期间 GitHub 的 {name} 发生变化。")
-                os.replace(Path(temporary) / name, path)
-        upload = cos_upload.upload_plan(path, plan["version"], sha256, version_directory=True)
-        if upload["url"] != plan["cos_url"].rsplit("/", 1)[0] + "/" + name:
-            raise ValueError("COS 目标在运行期间发生变化。")
-        public = "public_base_url" in cos_upload.target()
-        mirrored = cos_upload.remote_operation(SimpleNamespace(command="upload", env_file=ROOT / ".env.cos"), upload,
-                                               public=public)
-        state["android_cos"] = {**{key: mirrored[key] for key in ("status", "url", "key", "sha256", "size")},
-                                "public_download": "verified" if public else "not-verified"}
-        if not public:
-            state["android_cos"]["note"] = ANDROID_PUBLIC_NOTE
-    except (OSError, ValueError) as error:
-        state["android_cos"] = {"status": "failed", "error": str(error),
-                                "note": "APK 镜像失败不影响 GitHub 正式版与 COS beta；修复后重跑同版本 run。"}
-        print(f"Android APK 未镜像到 COS：{error}", flush=True)
+    else:
+        item = cos_object(plan, state, name)
+        try:
+            cos_upload.check_public_url(item)
+            state["android_cos"] = {"status": "verified", **item, "public_download": "verified"}
+        except ValueError as error:
+            state["android_cos"] = {"status": "failed", "error": str(error),
+                                    "note": "APK 镜像失败不影响 GitHub 正式版与 COS beta。" + cos_job_hint(state)}
+            print(f"Android APK 未在 COS 上通过核验：{error}", flush=True)
     save_state(directory, state)
 
 
@@ -603,15 +574,19 @@ def execute(args, github=None):
     if getattr(args, "continue_release", False):
         raise ValueError("--continue 已移除；run 自动完成正式 Release/Latest 与 COS beta，promote 单独推广 COS 稳定版。")
     plan, directory, state, _, github = prepare_artifacts(args, github)
-    print("公开 GitHub 正式 Release 并更新 Latest；COS 仅分发 beta。", flush=True)
+    print("公开 GitHub 正式 Release 并更新 Latest；随后核验 release.yml 完成的 COS beta 分发。", flush=True)
     finalize_github(plan, directory, state, github)
-    mirror_assets(directory, state, plan)
+    verified = verify_cos_objects(directory, state, plan)
     state["phase"] = "beta-cos-verified"
     save_state(directory, state)
-    manifest = macos_manifest.publish(directory, plan["version"], ROOT / ".env.cos", channel="beta")
-    state["beta_delivery"] = {"status": "published-and-verified", "manifest": manifest,
-                               "github_public": True, "stable_entries": "unchanged"}
-    mirror_android(directory, state, plan, github)
+    try:
+        manifest = macos_manifest.verify_beta(directory, plan["version"], verified)
+    except ValueError as error:
+        raise ValueError(f"{error}\n{cos_job_hint(state)}") from None
+    state["beta_delivery"] = {"status": manifest.pop("status"), "manifest": manifest,
+                              "delivered_by": "ait release.yml cos-beta", "ci_job": state.get("ci_cos_beta"),
+                              "github_public": True, "stable_entries": "not written by run"}
+    verify_android(directory, state, plan)
     state["phase"] = "release-complete"
     save_state(directory, state)
     return summary(state)
@@ -634,8 +609,8 @@ def main():
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
             child.add_argument("--resume-rebuild", action="store_true",
                                help="恢复已有同版本重建；显式指定源 SHA，保留原标签")
-            child.add_argument("--required-assets", action="store_true", default=True,
-                               help="下载桌面/COS 必需产物及 Linux DEB，复用已校验缓存；不下载 Windows 或其他 Linux 格式")
+            # Accepted for old resume commands; nothing is downloaded any more.
+            child.add_argument("--required-assets", action="store_true", help=argparse.SUPPRESS)
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()

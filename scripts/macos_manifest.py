@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import yaml
@@ -45,24 +46,47 @@ def read_updater(path):
     return value
 
 
-def plans(directory, version):
-    stable(version)
+def checksums(directory, names):
     sums = {}
     for line in (directory / "SHA256SUMS").read_text().splitlines():
         match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
         if not match or match[2] in sums:
             raise ValueError("SHA256SUMS 包含无效或重复记录。")
         sums[match[2]] = match[1].lower()
-    result = {}
-    for name in [*assets(version), "latest-mac.yml"]:
+    for name in names:
         if name not in sums:
             raise ValueError(f"SHA256SUMS 缺少 {name}。")
-        path = directory / name
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != sums[name]:
-                raise ValueError(f"{name} 与 Release 校验和不一致。")
+    return sums
+
+
+def verify_local(directory, name, sums):
+    with (directory / name).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != sums[name]:
+            raise ValueError(f"{name} 与 Release 校验和不一致。")
+
+
+def plans(directory, version):
+    stable(version)
+    sums = checksums(directory, [*assets(version), "latest-mac.yml"])
+    result = {}
+    for name in [*assets(version), "latest-mac.yml"]:
+        verify_local(directory, name, sums)
         if name != "latest-mac.yml":
-            result[name] = cos.upload_plan(path, version, sums[name], version_directory=True)
+            result[name] = cos.upload_plan(directory / name, version, sums[name], version_directory=True)
+    return result
+
+
+def remote_plans(directory, version, verified):
+    """Objects already checked on COS against GitHub digests; only latest-mac.yml is local."""
+    stable(version)
+    sums = checksums(directory, [*assets(version), "latest-mac.yml"])
+    verify_local(directory, "latest-mac.yml", sums)
+    result = {}
+    for name in assets(version):
+        item = verified.get(name)
+        if not item or item.get("sha256") != sums[name] or not item.get("url") or type(item.get("size")) is not int:
+            raise ValueError(f"{name} 缺少与 SHA256SUMS 一致的 COS 核验记录。")
+        result[name] = {key: item[key] for key in ("key", "url", "size", "sha256")}
     return result
 
 
@@ -73,20 +97,11 @@ def beta_version(version):
     return (*map(int, match.group(1, 2, 3)), 0 if match[4] else 1, int(match[4] or 0))
 
 
-def build(directory, version, verified, previous=None, *, channel="latest"):
-    if channel not in ("latest", "beta"):
-        raise ValueError("macOS 更新通道必须为 latest 或 beta。")
-    stable(version)
-    previous = copy.deepcopy(previous) if previous is not None else {}
-    if not isinstance(previous, dict):
-        raise ValueError("现有 COS 清单不是 JSON 对象。")
-    if channel == "beta":
-        stable(previous.get("version"))
-        macos = previous.get("macos")
-        if not isinstance(macos, dict) or not all(macos.get(key) for key in ("cos_url", "github_url")):
-            raise ValueError("发布 beta 前必须已有稳定版下载入口。")
-    elif previous and stable(previous.get("version")) > stable(version):
-        raise ValueError("COS 清单已指向更高版本，保留现有清单。")
+def channel_info(directory, version, verified, *, hash_files=True):
+    """The builder's updater metadata with paths rewritten to the files/v<version>/ route.
+
+    hash_files=False is for objects the ait release workflow mirrored: their SHA-256 and size were
+    checked on COS against the GitHub digests, and latest-mac.yml is anchored by SHA256SUMS."""
     info = read_updater(directory / "latest-mac.yml")
     if info.get("version") != version or not isinstance(info.get("files"), list) or not info["files"]:
         raise ValueError("builder 版本或 files 不匹配。")
@@ -105,10 +120,13 @@ def build(directory, version, verified, previous=None, *, channel="latest"):
         seen.add(name)
         if type(item.get("size")) is not int or item["size"] != verified[name]["size"]:
             raise ValueError(f"builder size 不匹配：{name}")
-        with (directory / name).open("rb") as stream:
-            digest = base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
-        if digest != item.get("sha512"):
-            raise ValueError(f"builder sha512 不匹配：{name}")
+        if hash_files:
+            with (directory / name).open("rb") as stream:
+                digest = base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
+            if digest != item.get("sha512"):
+                raise ValueError(f"builder sha512 不匹配：{name}")
+        elif not isinstance(item.get("sha512"), str) or not item["sha512"]:
+            raise ValueError(f"builder 缺少 sha512：{name}")
         item["url"] = f"files/v{version}/{name}"
     if f"Ait-{version}-macos-arm64.zip" not in seen:
         raise ValueError("macOS 自动更新缺少 ZIP。")
@@ -119,6 +137,24 @@ def build(directory, version, verified, previous=None, *, channel="latest"):
     if info.get("sha512", primary_info["sha512"]) != primary_info["sha512"]:
         raise ValueError("builder 顶层 sha512 不匹配。")
     info.update(path=f"files/v{version}/{primary}", sha512=primary_info["sha512"])
+    return info
+
+
+def build(directory, version, verified, previous=None, *, channel="latest", hash_files=True):
+    if channel not in ("latest", "beta"):
+        raise ValueError("macOS 更新通道必须为 latest 或 beta。")
+    stable(version)
+    previous = copy.deepcopy(previous) if previous is not None else {}
+    if not isinstance(previous, dict):
+        raise ValueError("现有 COS 清单不是 JSON 对象。")
+    if channel == "beta":
+        stable(previous.get("version"))
+        macos = previous.get("macos")
+        if not isinstance(macos, dict) or not all(macos.get(key) for key in ("cos_url", "github_url")):
+            raise ValueError("发布 beta 前必须已有稳定版下载入口。")
+    elif previous and stable(previous.get("version")) > stable(version):
+        raise ValueError("COS 清单已指向更高版本，保留现有清单。")
+    info = channel_info(directory, version, verified, hash_files=hash_files)
     channels = previous.setdefault("channels", {})
     if (not isinstance(channels, dict) or not isinstance(channels.get("latest", {}), dict)
             or not isinstance(channels.get(channel, {}), dict)):
@@ -172,13 +208,51 @@ def check_public(url, body):
             raise ValueError("COS 清单缺少 Cache-Control: no-cache。")
 
 
-def publish(directory, version, env_file, *, channel="latest"):
+# Fields the ait release workflow derives from latest-mac.yml; other channel fields may carry over.
+CHANNEL_FIELDS = ("version", "path", "sha512", "releaseDate", "files")
+
+
+def verify_beta(directory, version, verified):
+    """Read-only check that the public pointer's beta channel names this release's updater files."""
+    url = f"{cos.public_base()}/{KEY}"
+    try:
+        with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as response:
+            status, body = response.status, response.read(LIMIT + 1)
+    except HTTPError as error:
+        raise ValueError(f"读取公开 COS 清单失败（HTTP {error.code}）。") from None
+    except URLError:
+        raise ValueError("读取公开 COS 清单无法连接；网络恢复后可重试。") from None
+    if status != 200 or len(body) > LIMIT:
+        raise ValueError("公开 COS 清单不可读或超过 16 KiB。")
+    try:
+        manifest = json.loads(body)
+    except ValueError:
+        raise ValueError("公开 COS 清单不是有效 JSON。") from None
+    beta = manifest.get("channels", {}).get("beta") if isinstance(manifest, dict) and isinstance(manifest.get("channels"), dict) else None
+    held = beta.get("version") if isinstance(beta, dict) else None
+    if held is None or beta_version(held) < beta_version(version):
+        raise ValueError(f"COS beta 通道仍为 {held or '空'}，尚未指向 {version}。")
+    result = {"url": url, "sha256": hashlib.sha256(body).hexdigest(), "size": len(body),
+              "beta": held, "stable": manifest.get("version")}
+    if held != version:
+        # A later release already moved the channel on; this release's files were still verified.
+        return {"status": "superseded", **result}
+    expected = channel_info(directory, version, verified, hash_files=False)
+    for field in CHANNEL_FIELDS:
+        if beta.get(field) != expected.get(field):
+            raise ValueError(f"COS beta 通道的 {field} 与本版 latest-mac.yml 不一致。")
+    return {"status": "published-and-verified", **result}
+
+
+def publish(directory, version, env_file, *, channel="latest", verified=None):
+    """Publish the pointer. verified holds remotely checked objects when no installers are local."""
     if channel not in ("latest", "beta"):
         raise ValueError("macOS 更新通道必须为 latest 或 beta。")
     config = cos.target()
     if config["key_prefix"]:
         raise ValueError("服务端固定 files/v<version>/ 路由要求 COS key_prefix 为空。")
-    verified = plans(directory, version)
+    hash_files = verified is None
+    verified = plans(directory, version) if hash_files else remote_plans(directory, version, verified)
     # Recheck every object immediately before touching the mutable pointer.
     for plan in verified.values():
         cos.check_public_url(plan)
@@ -192,7 +266,7 @@ def publish(directory, version, env_file, *, channel="latest"):
         with lock_path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             previous = read_current(client, CosServiceError, config["bucket"])
-            body = build(directory, version, verified, previous, channel=channel)
+            body = build(directory, version, verified, previous, channel=channel, hash_files=hash_files)
             (directory / KEY).write_bytes(body)
             digest = hashlib.sha256(body).hexdigest()
             stable_version = json.loads(body)["version"]

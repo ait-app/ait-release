@@ -194,7 +194,8 @@ def publish_website(directory, artifacts, state, plan, args, checkpoint):
     return {**deployment, **verified, "pr_url": record.get("pr_url")}
 
 
-def verify_server(directory, artifacts, plan, args):
+def verify_server(directory, artifacts, plan, args, sizes):
+    """sizes: GitHub asset sizes of the macOS files; installers are not kept locally."""
     expected = json.loads((artifacts / "latest-macos.json").read_text())
     api = SERVER + "/api/v1"
 
@@ -212,11 +213,9 @@ def verify_server(directory, artifacts, plan, args):
         for name in plan["macos_assets"]:
             response = request(api + f"/updates/macos/files/{plan['tag']}/{name}", ranged=True)
             try:
-                if response.status_code != 206 or response.headers.get("Content-Range") != f"bytes 0-0/{(artifacts / name).stat().st_size}":
+                if (response.status_code != 206 or response.headers.get("Content-Range") != f"bytes 0-0/{sizes[name]}"
+                        or len(response.raw.read(2)) != 1):
                     return None
-                with (artifacts / name).open("rb") as stream:
-                    if response.raw.read(2) != stream.read(1):
-                        return None
             finally:
                 response.close()
         response = request(SERVER + "/login")

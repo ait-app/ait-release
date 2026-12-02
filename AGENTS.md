@@ -2,11 +2,11 @@
 
 本仓库管理 Ait 的跨仓库 release。开始发布、准备版本、上传国内镜像或更新下载链接时，先读本文件；COS 首次配置与命令见 [docs/cos.md](docs/cos.md)。
 
-开始、继续或 finalize release 时，读取 [Ait 发布编排](docs/ait-release.md)，执行 `./scripts/release plan|run|status <version>`。常规 `run` 自动完成源码/产物校验 → GitHub 正式 Release 并设为 Latest（`draft=false`、`prerelease=false`）→ COS 六个版本文件与 `channels.beta` 分发，完成后停止。Draft ready 不暂停；COS 的顶层稳定版本、手动下载、`channels.latest` 与服务端 stable 别名保持原值。GitHub 正式版/Latest 与 COS 稳定通道是两个独立发布范围。使用 `--required-assets` 下载桌面/COS 必需文件、一种 Linux 安装包和校验元数据，复用有效缓存；Windows 和额外 Linux 格式仅远端核验。
+开始、继续或 finalize release 时，读取 [Ait 发布编排](docs/ait-release.md)，执行 `./scripts/release plan|run|status <version>`。COS 六个版本文件、APK 与 `channels.beta` 由 ait 的 `release.yml`（`cos-beta` 作业）在构建后直接分发。常规 `run` 自动完成源码校验 → 等待整个工作流 → 用 GitHub digest 核对附件 → GitHub 正式 Release 并设为 Latest（`draft=false`、`prerelease=false`）→ 从公网复核 CI 的 COS 文件与 `channels.beta`，完成后停止。`run` 不下载安装包或归档、不上传 COS、不需要本机 COS 凭据，只读取 `SHA256SUMS`、`BUILD-INFO.json`、`latest-mac.yml`。Draft ready 不暂停；COS 的顶层稳定版本、手动下载、`channels.latest` 与服务端 stable 别名保持原值。GitHub 正式版/Latest 与 COS 稳定通道是两个独立发布范围。COS 复核失败时按报错重跑 `cos-beta` 作业，再重跑同版本 `run`。
 
 GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft、Prerelease 或 github-finalized 记录均用同版本 `run` 恢复，自动完成正式 Release/Latest；不会进入 COS 稳定推广。
 
-仅在用户明确要求 **COS 稳定通道/下载入口上线** 时，读取 [COS 稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。它复用同批产物，负责 COS 稳定清单与手动下载入口、官网 PR/Pages 部署和服务端生产入口验证，不更改 GitHub Release/Latest。旧 `--continue` 已移除，历史继续授权不构成 COS 稳定推广授权。官网和服务端分别记录线上验证结果，仅验证成功后报告上线。
+仅在用户明确要求 **COS 稳定通道/下载入口上线** 时，读取 [COS 稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。它复核 CI 已镜像的同批 COS 对象（不下载、不上传安装包），负责 COS 稳定清单与手动下载入口、官网 PR/Pages 部署和服务端生产入口验证，不更改 GitHub Release/Latest。旧 `--continue` 已移除，历史继续授权不构成 COS 稳定推广授权。官网和服务端分别记录线上验证结果，仅验证成功后报告上线。
 
 ## 仓库与目录
 
@@ -31,14 +31,14 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
    - ait：`.github/workflows/release.yml`、`scripts/release-version.mjs`、`scripts/verify-release-version.mjs`；历史报告在 `docs/reports/releases/`。桌面发布与 Android、iOS 发布分别选择对应工作流。
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
-4. 先验证产物和 GitHub 来源，再公开 GitHub 正式 Release 并更新 Latest、上传 COS 并最后只更新 beta 清单。稳定推广时使用已验证的同批产物更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
+4. ait 工作流在 Draft 阶段完成 COS 上传与 beta 清单；编排先以 GitHub digest 验证产物和来源，再公开 GitHub 正式 Release 并更新 Latest，最后复核 COS 文件与 beta 清单。稳定推广时复核同批 COS 对象后更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
 5. 常规 release 交付版本、源码、GitHub 正式版/Latest、COS Beta 地址和摘要，标明 COS 稳定清单及下载入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
 
 ## 平台访问
 
 - GitHub：使用现有 `gh` 登录，先运行 `gh auth status`。跨仓库命令显式传 `--repo ait-app/ait` 或 `--repo ait-app/ait-web`，例如 `gh release view <tag> --repo ait-app/ait`。
 - 腾讯 CNB：在配置的 ait-server 工作区使用 `cnb`，复用用户在该目录准备的登录配置。用本仓库 `./scripts/cnb-api` 自动读取工作区并加载可选的 `.env.cnb`；先执行 `./scripts/cnb-api check` 实际验证 Release 读取。登录状态用 `cnb status`，未登录由用户在该目录终端执行 `cnb login`。出现缺少 `repo-release:r` 的 403 时按 [CNB 授权说明](docs/cnb.md) 配置 API 令牌。命令显式传 `--repo ait-app/ait-server`，具体参数先看 `cnb <module> <tool> --help`。
-- 腾讯云 COS：统一使用本仓库 `./scripts/cos`；目标唯一配置是 `config/cos.json`。凭据使用 COS 环境变量或本仓库 `.env.cos`。先 `./scripts/cos check`，再执行上传。
+- 腾讯云 COS：常规 beta 上传由 ait 仓库 Actions 的 `COS_SECRET_ID`/`COS_SECRET_KEY` 完成。本仓库 `./scripts/cos` 用于稳定清单（promote）和手工兜底；目标唯一配置是 `config/cos.json`。凭据使用 COS 环境变量或本仓库 `.env.cos`。先 `./scripts/cos check`，再写入。
 - 凭据通过本机交互命令配置；日志和交付材料只记录配置状态、错误码与请求 ID。`.env.cos`、token 和签名 URL 中的认证参数留在本地。
 
 ## 下载入口
@@ -50,14 +50,14 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 - ait-web 的所有现有语言 `content/docs/<lang>/platforms.md`（目前 zh、en、ja），以及引用当前版本的 `quick-start.md` 与内容来源记录。
 - ait-server 的 `web/src/views/LoginView.vue`：动态入口使用 `/v1/downloads/macos` 和 `/v1/downloads/macos/latest`，版本随根 COS JSON 更新；每次验证源码、登录页测试及 bundle 中的两个接口。旧静态入口仍同步 DMG URL 与可见版本。
 
-独立 daemon 归档 `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz` 与 DMG 同批上传 COS。稳定推广时同步 ait-web 的所有 `content/docs/<lang>/daemon.md`：表格中的 GitHub 与 COS 链接、`VERSION=` 和当前 `v<version>` 标签一起更新，保留历史迁移说明链接；该文档的版本独立于 DMG 入口记录。
+独立 daemon 归档 `Ait-<version>-daemon-linux-x64.tar.gz`、`Ait-<version>-daemon-macos-arm64.tar.gz` 与 DMG 由 ait 工作流同批上传 COS。稳定推广时同步 ait-web 的所有 `content/docs/<lang>/daemon.md`：表格中的 GitHub 与 COS 链接、`VERSION=` 和当前 `v<version>` 标签一起更新，保留历史迁移说明链接；该文档的版本独立于 DMG 入口记录。
 
 在以上仓库搜索本次旧文件名，确认相关入口都已处理。服务端内的 `web/` 是 ait-server 前端，官网项目使用配置中的 ait-web 工作区。
 
 ## COS 上传约定
 
-常规 beta 编排将 DMG、ZIP、生成的 blockmap 与独立 daemon 上传到 `v<version>/`，文件名与 GitHub Release 一致；保留旧版本目录。所有文件公开下载验证成功后，最后更新桶根目录 `latest-macos.json` 中的 beta 通道；顶层稳定版本、手动 DMG 地址和 latest 通道保持原值。promote 才更新稳定入口。清单由真实 `latest-mac.yml` 生成，保留摘要、大小和日期，将更新资源路径改为 `files/v<version>/<filename>`；详见 [macOS 更新清单](docs/macos-updates.md)。用明确版本的 GitHub Release 产物，并将其 SHA-256 与该 Release 的 `SHA256SUMS` 核对。`./scripts/cos upload <file> --version <version> --version-directory --dry-run` 可离线预览。
+ait 的 `release.yml`（`cos-beta` 作业，脚本 `scripts/cos-release.mjs`）将 DMG、ZIP、两份 blockmap 与独立 daemon 上传到 `v<version>/`，文件名与 GitHub Release 一致；保留旧版本目录。所有文件公开下载验证成功后，最后更新桶根目录 `latest-macos.json` 中的 beta 通道；顶层稳定版本、手动 DMG 地址和 latest 通道保持原值。promote 才更新稳定入口。清单由真实 `latest-mac.yml` 生成，保留摘要、大小和日期，将更新资源路径改为 `files/v<version>/<filename>`；详见 [macOS 更新清单](docs/macos-updates.md)。
 
-版本目录文件同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。每个对象按顺序上传，避免同名产物并发发布。只在实际上传与公开 URL 验证完成后报告镜像可用。
+CI 对版本目录文件同名同大小且 SHA-256 元数据一致时复用已有对象；存在不同内容或缺少校验元数据时停止，保留已有对象。本仓库 `run` 不重复上传，而是逐个复核公开对象的大小、`x-cos-meta-sha256`（与 GitHub digest 及 `SHA256SUMS` 一致）与单段 Range，并核对 `channels.beta` 与本版 `latest-mac.yml` 一致；只在这些复核通过后报告镜像可用。手工兜底时 `./scripts/cos upload <file> --version <version> --version-directory --dry-run` 可离线预览。
 
-稳定版 GitHub Release 附带 `Ait-<version>-android.apk` 时，`run` 在更新 beta 清单后按 GitHub digest 与 `SHA256SUMS` 下载并上传到同一 `v<version>/`，经 `config/cos.json` 的 `public_base_url`（`https://download.aitapp.cn`）做匿名 HEAD 与单段 Range 校验。COS 默认域名拒绝公开下载 APK/IPA（`DownloadForbidden`），未配置自定义域名时只核对存储大小与 SHA-256 元数据并记为 `public_download: not-verified`，不改名规避。缺少 APK 或 APK 镜像失败只记录在 `android_cos`，不影响 GitHub 正式版与 COS beta 完成。所有公开链接（版本目录、清单、官网与服务端入口）使用 `public_base_url`。
+稳定版 GitHub Release 附带 `Ait-<version>-android.apk` 时，CI 在更新 beta 清单后把它上传到同一 `v<version>/`；`run` 经 `config/cos.json` 的 `public_base_url`（`https://download.aitapp.cn`）做匿名 HEAD 与单段 Range 复核。COS 默认域名拒绝公开下载 APK/IPA（`DownloadForbidden`），不改名规避。缺少 APK 或 APK 复核失败只记录在 `android_cos`，不影响 GitHub 正式版与 COS beta 完成。所有公开链接（版本目录、清单、官网与服务端入口）使用 `public_base_url`。

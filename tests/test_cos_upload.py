@@ -186,6 +186,27 @@ class CosUploadTests(unittest.TestCase):
         with patch.object(cos.urllib.request, "urlopen", side_effect=[head, partial]), self.assertRaisesRegex(ValueError, "Range"):
             cos.check_public_url(self.plan)
 
+    def test_remote_object_without_local_file_checks_metadata_and_one_byte_range(self):
+        remote = {key: self.plan[key] for key in ("key", "url", "size", "sha256")}
+        head = Mock()
+        head.status, head.headers = 200, self.headers
+        partial = Mock()
+        partial.status, partial.headers = 206, {"Content-Range": f"bytes 0-0/{self.plan['size']}"}
+        for response in (head, partial):
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+        for served, ok in ((b"x", True), (b"xy", False), (b"", False)):
+            partial.read.return_value = served
+            with self.subTest(served=served), patch.object(cos.urllib.request, "urlopen", side_effect=[head, partial]):
+                if ok:
+                    cos.check_public_url(remote)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Range"):
+                        cos.check_public_url(remote)
+        head.headers = {**self.headers, "x-cos-meta-sha256": "0" * 64}
+        with patch.object(cos.urllib.request, "urlopen", side_effect=[head]), self.assertRaisesRegex(ValueError, "SHA-256"):
+            cos.check_public_url(remote)
+
     def test_versioned_bucket_blocks_writes(self):
         args = SimpleNamespace(command="upload", env_file=self.root / ".env.cos")
         client = Mock()
