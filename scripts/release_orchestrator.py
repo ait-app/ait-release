@@ -31,6 +31,8 @@ WORKFLOW = ".github/workflows/release.yml"
 COS_JOB = "Mirror Release to COS and update beta channel"
 # Small files read locally: checksums, build source and updater metadata. Installers stay remote.
 METADATA = ("latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
+# Pauses between attempts of a read-only gh call that hit a transient network failure.
+GH_RETRY_DELAYS = (1, 2, 4)
 REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web",
          "ait-server": "https://cnb.cool/ait-app/ait-server"}
 
@@ -148,13 +150,31 @@ def validate_build_info(info, plan, source_commit):
     return int(match[1])
 
 
+def retry_gh(arguments, transient, failure):
+    """Repeat a read-only gh call while its outcome is unknown, a bounded number of times."""
+    for delay in (*GH_RETRY_DELAYS, None):
+        result = command(arguments, check=False)
+        if not transient(result):
+            return result
+        if delay is not None:
+            time.sleep(delay)
+    detail = (result.stderr or "").strip()
+    raise ValueError(f"{failure}已尝试 {len(GH_RETRY_DELAYS) + 1} 次（重试 {len(GH_RETRY_DELAYS)} 次），"
+                     f"请检查网络和 gh 登录。\n{detail}".rstrip())
+
+
+def not_json(result):
+    try:
+        json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return True
+    return False
+
+
 class GitHub:
     def api(self, endpoint, missing=False):
-        result = command(["gh", "api", f"repos/{REPOSITORY}/{endpoint}"], check=False)
-        try:
-            value = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            raise ValueError("GitHub API 未返回 JSON，请检查网络和 gh 登录。") from None
+        result = retry_gh(["gh", "api", f"repos/{REPOSITORY}/{endpoint}"], not_json, "GitHub API 未返回 JSON，")
+        value = json.loads(result.stdout)
         if result.returncode:
             if missing and value.get("status") in (404, "404"):
                 return None
@@ -208,10 +228,11 @@ class GitHub:
         return runs
 
     def download(self, tag, names, directory):
-        arguments = ["gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", str(directory)]
+        arguments = ["gh", "release", "download", tag, "--repo", REPOSITORY, "--dir", str(directory),
+                     "--clobber"]  # A retry overwrites partial files; callers pass temporary directories.
         for name in names:
             arguments.extend(["--pattern", name])
-        command(arguments)
+        retry_gh(arguments, lambda result: result.returncode != 0, "GitHub Release 附件下载失败，")
 
     def wait_ready(self, plan, source_commit, directory, timeout, interval, progress, *, rebuild=False):
         deadline = time.monotonic() + timeout
