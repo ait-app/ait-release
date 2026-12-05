@@ -2,15 +2,15 @@
 
 入口为 `./scripts/release`，工作区读取根 `config.toml`。用户说“开始 release”或“继续 release”时，常规流程自动完成 GitHub 正式 Release/Latest，并核验 COS Beta，随后停止。COS 稳定分发使用独立的 [promote 工作流](stable-promotion.md)。
 
-COS Beta 分发由 ait 的 `release.yml` 完成：`cos-beta` 作业（Mirror Release to COS and update beta channel）从 Draft Release 下载六个桌面文件与 APK，上传到 COS `v<version>/`，公开验证后只更新 `channels.beta`。本编排不下载安装包或归档，不上传 COS，也不需要本机 COS 凭据；它用 GitHub 的服务端 digest 核对附件，并从公网复核 CI 的 COS 结果。
+COS Beta 分发由 ait 的 `cos-upload.yml` 完成：`cos-beta` 作业（Mirror Release to COS and update beta channel）从 Draft Release 下载六个桌面文件与 APK，上传到 COS `v<version>/`，公开验证后只更新 `channels.beta`。稳定标签的 `release.yml` 在 Release 作业成功、`android-apk` 结束后由 `cos-upload` 作业启动它，随后发布运行即结束，不等待上传（[ADR-334](https://github.com/ait-app/ait/blob/main/docs/decisions/clients/adr-334-cos-upload-workflow.md)）。本编排不下载安装包或归档，不上传 COS，也不需要本机 COS 凭据；它用 GitHub 的服务端 digest 核对附件，等待同标签的上传运行结束后再从公网复核 CI 的 COS 结果。
 
 ```mermaid
 flowchart LR
   A[准备版本并合入 main] --> B[标签触发 release.yml]
-  B --> C[构建 / Draft / CI 镜像 COS 并更新 channels.beta]
+  B --> C[构建 / Draft / 启动 cos-upload.yml]
   C --> D[GitHub digest 与构建来源校验]
   D --> E[GitHub 正式 Release / 更新 Latest]
-  E --> F[公网复核 COS 六个文件与 channels.beta]
+  E --> F[等待上传运行 / 公网复核 COS 六个文件与 channels.beta]
   F --> G[release-complete / 停止]
 ```
 
@@ -18,12 +18,12 @@ Draft 是构建期间的中间状态，CI 在 Draft 阶段完成 COS Beta。校�
 
 ## 准备发布源码
 
-1. 检查 ait 目录、origin、未提交改动与远端 main。保留用户改动，必要时使用独立 worktree。以 GitHub Latest 的 BUILD-INFO 实际源码为比较基线；同版本重建可能保留原标签，不能只比较标签。
-2. 确定版本，统一 Cargo/npm workspaces、锁文件、本地打包版本和 CHANGELOG。当前编排使用 `X.Y.Z`；GitHub 使用正式 Release，Beta 仅指 COS 更新通道，不给同批文件改名成 `-beta.N`。
+1. 在 ait 项目新建隔离工作区完成版本准备：用 `workspace_create`（`isolation=worktree`、`baseBranch=main`、标题 `release <version>`），以远端 main 为基线，版本改动、检查与 PR 都在该工作区进行；不要在本地 ait 主 checkout（Ait 中标注“主工作区 - 不要跑任务”的目录）里直接改版本。以 GitHub Latest 的 BUILD-INFO 实际源码为比较基线；同版本重建可能保留原标签，不能只比较标签。
+2. 版本号固定取上一发布版最后一位数字加一（其余位不变：`0.3.6` → `0.3.7`，`0.3.9` → `0.3.10`），不升级中间位或主版本位，不因改动大小改号，不使用 `-beta`、`-rc` 等后缀；上一版以 GitHub Latest 标签为准，并与 COS `channels.beta` 交叉核对，不一致时先处理差异。随后统一 Cargo/npm workspaces、锁文件、本地打包版本和 CHANGELOG。当前编排使用 `X.Y.Z`；GitHub 使用正式 Release，Beta 仅指 COS 更新通道，不给同批文件改名成 `-beta.N`。
 3. 即使只发桌面，也执行生产身份 Expo prebuild、锁定 CocoaPods 的安装与 `pod install --deployment`，同步并验证已提交的 iOS 元数据和本地 Pod 锁。移动端构建/商店提交仍以本次明确授权为准。
-4. 按 ait 发布指南完成版本、发布脚本、desktop main build、类型和适用检查，将版本 PR 合入 main，再锁定源 commit。记录 PR 与合并提交的验证；必要时用树/文件指纹说明版本或文档改动的等价关系。
+4. 按 ait 发布指南完成版本、发布脚本、desktop main build、类型和适用检查，在该工作区分支提交并推送、开版本 PR（标题 `chore: prepare release <version>`，描述写入验证证据），CI 全绿后合入 main，以 merge commit 作为 `run --source-commit`；版本 PR 合并后才打标签。记录 PR 与合并提交的验证；必要时用树/文件指纹说明版本或文档改动的等价关系。
 
-编排复验 Cargo/npm、原生版本和本地 Pod checksum，要求源码已属于 origin/main 历史，通过后才推送标签。常规流程只检查 ait 工作区；官网与服务端状态由稳定推广检查。
+编排复验 Cargo/npm、原生版本和本地 Pod checksum，要求源码已属于 origin/main 历史，通过后才推送标签。常规流程只检查 ait 仓库；官网与服务端状态由稳定推广检查。
 
 ## 预览、运行和状态
 
@@ -37,7 +37,7 @@ Draft 是构建期间的中间状态，CI 在 Draft 阶段完成 COS Beta。校�
 
 ## 构建、校验与分发
 
-1. 标签触发 ait 的 release.yml。Linux、macOS、Windows、Web 镜像及 Release 汇总通过；macOS 必须签名、公证，成品门禁通过。编排等待整个工作流结束，包括 `android-apk` 与 `cos-beta`；这两个作业失败不会让工作流失败，因此编排另行读取 `cos-beta` 作业结论并记录在 `ci_cos_beta`。
+1. 标签触发 ait 的 release.yml。Linux、macOS、Windows、Web 镜像及 Release 汇总通过；macOS 必须签名、公证，成品门禁通过。编排等待整个工作流结束，包括 `android-apk` 与只负责启动上传的 `cos-upload`；这两个作业失败不会让工作流失败。GitHub 正式版发布后，编排按运行名 `Upload v<version> to COS` 查找并等待 `cos-upload.yml` 的运行结束，把其中 `cos-beta` 作业的结论记录在 `ci_cos_beta`；上传运行失败即停止。旧标签的 `cos-beta` 仍在 release.yml 内时不需要单独的上传运行。
 2. 核对 BUILD-INFO 的源码、标签、版本和成功工作流。只读取 `SHA256SUMS`、`BUILD-INFO.json`、`latest-mac.yml` 三个元数据文件，大小与 GitHub API digest 一致后保存在产物目录。
 3. 要求 DMG、ZIP、两份 blockmap、两个 daemon 与三个元数据都有 GitHub 服务端 SHA-256 digest；SHA256SUMS 列出的每个附件（含 Windows、Linux 安装包和 APK）的 digest 必须与其中记录一致。核对前后比对附件 ID、大小、digest、更新时间，来源变化即停止。不下载任何安装包或归档。
 4. GitHub Draft 自动公开为正式 Release 并更新 Latest；旧 Prerelease 记录取消预发布标记，已是正式 Latest 时幂等复用。通过 GitHub API 确认 draft=false、prerelease=false、Latest 指向本版，并复核附件未变；已有更新的 GitHub Latest 时停止，防止回退。发布说明同步真实的公开状态，测试/兼容性限制如实保留。
@@ -46,7 +46,9 @@ Draft 是构建期间的中间状态，CI 在 Draft 阶段完成 COS Beta。校�
    若 SHA256SUMS 列有 Google 签名的 `Ait-<version>-android.apk`，同样经 `https://download.aitapp.cn` 复核其公开对象。无 APK 记为 `absent`，复核失败记为 `failed`，均不阻止 `release-complete`。
 7. GitHub 正式 Release/Latest、COS 文件和 Beta 清单均验证成功后记录 `release-complete`，常规流程结束。该完成条件不包含 COS 稳定清单、官网部署或服务端稳定入口验证。GitHub/AUR 等既有异步自动化单独跟进，不纳入 COS 稳定推广。
 
-GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。COS 复核失败时，错误信息给出 `cos-beta` 作业结论、地址及重跑命令 `gh run rerun <run-id> --job <job-id> --repo ait-app/ait`；修复原因（例如 ait 仓库的 `COS_SECRET_ID`/`COS_SECRET_KEY`）并重跑该作业后，重跑同版本 run，编排会等待新的作业尝试结束再复核。重跑不移动标签，不覆盖不同内容。构建所用 release.yml 早于 `cos-beta`，或作业已超过 GitHub 重跑期限时，不要重新触发同标签构建（会再次提交移动端并覆盖 Release 附件）；由维护者按 [手工兜底](macos-updates.md#清单来源与发布顺序) 下载本版文件，用 `./scripts/cos upload --version-directory` 与 `publish-macos --channel beta` 补齐，再重跑同版本 run。
+GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。COS 复核失败时，错误信息给出上传运行的结论、地址及重跑命令 `gh run rerun <upload-run-id> --repo ait-app/ait`；修复原因（例如 ait 仓库的 `COS_SECRET_ID`/`COS_SECRET_KEY`）后重跑该上传运行，或用 `gh workflow run cos-upload.yml --repo ait-app/ait --ref main -f tag=v<version>` 重新启动一次，再重跑同版本 run，编排会等待新的运行结束再复核。已上传且内容一致的对象会被复用；重跑不移动标签，不覆盖不同内容。任何情况下都不要为同一标签重新触发 release.yml（会重建桌面、再次提交移动端并覆盖 Release 附件）；上传运行无法修复时，由维护者按 [手工兜底](macos-updates.md#清单来源与发布顺序) 下载本版文件，用 `./scripts/cos upload --version-directory` 与 `publish-macos --channel beta` 补齐，再重跑同版本 run。
+
+自动化发布（定时任务）由 M4 驱动；无法自动恢复的问题（版本核对、版本 PR、编排、CI 或 COS 复核）交给顾问模型 agy（antigravity）的 Gemini 4 Neon（`gemini-4-neon`，极高推理）处理，再继续同一版本；不换版本、不为同一标签重建 release.yml。
 
 ## 恢复与重建
 
@@ -67,4 +69,4 @@ GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。COS �
 - 仅在用户明确要求 COS latest/stable、稳定下载入口或官网/服务端入口上线时执行 `release promote <version>`，见 [COS 稳定版推广](stable-promotion.md)。通用 release/finalize 和 GitHub Latest 更新均不进入 promote。
 - COS 稳定推广前补齐当前源码覆盖率与生产协议兼容验收；测试数量和覆盖率分别报告，历史指标不当作当前结果。GitHub Release Notes 分别说明 GitHub 发布、COS Beta、COS 稳定入口和待验收事项。
 - release.yml 构建时会推送 Web client 镜像，其存在不代表 ait-server 已部署。服务端独立版本与生产部署按其自己的流程管理。
-- COS Beta 的常规修复是重跑 `cos-beta` 作业；[本地通道命令](macos-updates.md#仅更新-beta-通道)仅作手工兜底，不改变 GitHub 状态，不能代替 GitHub finalize。
+- COS Beta 的常规修复是重跑该标签的 COS 上传运行，或重新启动 `cos-upload.yml`；[本地通道命令](macos-updates.md#仅更新-beta-通道)仅作手工兜底，不改变 GitHub 状态，不能代替 GitHub finalize。

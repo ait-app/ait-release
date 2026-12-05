@@ -37,9 +37,9 @@ def execute(args, github=None):
     # The ait release workflow mirrored these files; promotion only rechecks them before the pointer.
     verified = release.verify_cos_objects(directory, state, plan)
     # CI's cos-beta job also rewrites latest-macos.json, without sharing our lock.
-    active = github.active_release_runs()
+    active = github.active_cos_writers()
     if active:
-        raise ValueError("ait release.yml 仍有运行中的构建，其 cos-beta 作业可能同时改写 latest-macos.json；"
+        raise ValueError("ait 仍有运行中的 release.yml 或 cos-upload.yml 运行，可能同时改写 latest-macos.json；"
                          f"等待其结束后重跑 promote：{', '.join(run.get('html_url', str(run.get('id'))) for run in active)}")
     state["macos_manifest"] = release.macos_manifest.publish(directory, plan["version"], release.ROOT / ".env.cos",
                                                              channel="latest", verified=verified)

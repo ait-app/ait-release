@@ -72,8 +72,14 @@ class FakeGitHub:
         self.latest = None
         self.downloads = []
         self.active = []
-        self.job = {"id": 77, "status": "completed", "conclusion": "success",
-                    "url": "https://github.com/ait-app/ait/actions/runs/123/job/77", "run_attempt": 1}
+        # ADR-334: the mirror runs in cos-upload.yml, which release.yml only dispatches.
+        self.upload_runs = [{"id": 456, "status": "completed", "conclusion": "success", "run_attempt": 1,
+                             "display_title": f"Upload {plan['tag']} to COS", "head_branch": plan["tag"],
+                             "event": "workflow_dispatch",
+                             "html_url": "https://github.com/ait-app/ait/actions/runs/456"}]
+        self.mirror_job = {"id": 77, "status": "completed", "conclusion": "success",
+                           "url": "https://github.com/ait-app/ait/actions/runs/456/job/77", "run_attempt": 1}
+        self.inline_cos = False
 
     def tamper(self, suffix):
         """The uploaded asset differs from what SHA256SUMS lists."""
@@ -102,10 +108,40 @@ class FakeGitHub:
             self.latest = plan["tag"]
         return self.value
 
-    def cos_job(self, run):
-        return dict(self.job)
+    def api(self, endpoint, missing=False):
+        if not endpoint.startswith("actions/runs/"):
+            raise AssertionError(f"unexpected API call: {endpoint}")
+        return {"id": 123, "status": "completed", "conclusion": "success", "run_attempt": 1,
+                "html_url": self.info["workflowRunUrl"]}
 
-    def active_release_runs(self):
+    def job(self, run, name):
+        absent = {"status": "absent", "run_id": run["id"], "run_url": run.get("html_url"),
+                  "note": f"该运行没有 {name} 作业。"}
+        if name != release.COS_JOB:
+            return {"id": 78, "status": "completed", "conclusion": "success", "run_attempt": 1,
+                    "url": f"https://github.com/ait-app/ait/actions/runs/{run['id']}/job/78",
+                    "run_id": run["id"], "run_url": run.get("html_url")}
+        if (run["id"] == 123 and not self.inline_cos) or self.mirror_job.get("status") == "absent":
+            return absent
+        return {**self.mirror_job, "run_id": run["id"], "run_url": run.get("html_url")}
+
+    def cos_job(self, run):
+        return self.job(run, release.COS_JOB)
+
+    def cos_upload_runs(self, tag):
+        return [dict(run) for run in self.upload_runs if run.get("display_title") == f"Upload {tag} to COS"]
+
+    def wait_cos_upload(self, plan, timeout, interval, progress):
+        runs = self.cos_upload_runs(plan["tag"])
+        if not runs:
+            raise ValueError(f"未找到 {plan['tag']} 的 Upload to COS 运行；" + release.cos_upload_hint(plan))
+        run = runs[0]
+        progress(run)
+        if run["status"] == "completed" and run.get("conclusion") != "success":
+            raise ValueError(f"ait 的 COS 上传运行失败：{run.get('html_url')}。" + release.cos_upload_hint(plan, run))
+        return run
+
+    def active_cos_writers(self):
         return list(self.active)
 
     def download(self, tag, names, directory):
@@ -357,7 +393,7 @@ class ReleaseFlowTests(unittest.TestCase):
 
     def test_cos_failure_preserves_website_and_resume_reuses_tag_and_release(self):
         self.fail_cos = True
-        with self.assertRaisesRegex(ValueError, "gh run rerun 123 --job 77 --repo ait-app/ait"):
+        with self.assertRaisesRegex(ValueError, "gh run rerun 456 --repo ait-app/ait"):
             self.execute()
         for name, content in self.original.items():
             self.assertEqual((self.web / name).read_text(), content)
@@ -428,26 +464,50 @@ class ReleaseFlowTests(unittest.TestCase):
             website.prepare(self.web, "0.2.0", self.plan["cos_url"])
 
 
-    def test_beta_channel_failure_names_the_ci_job_and_resume_completes(self):
-        self.github.job.update(conclusion="failure")
+    def test_beta_channel_failure_names_the_upload_run_and_resume_completes(self):
+        self.github.mirror_job.update(conclusion="failure")
         self.fail_beta = True
-        with self.assertRaisesRegex(ValueError, "cos-beta 作业：failure .*job/77"):
+        with self.assertRaisesRegex(ValueError, "COS 上传运行：failure .*runs/456"):
             self.execute()
         for name, content in self.original.items():
             self.assertEqual((self.web / name).read_text(), content)
         self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
         self.fail_beta = False
-        self.github.job.update(conclusion="success", run_attempt=2)
+        self.github.mirror_job.update(conclusion="success", run_attempt=2)
         result = self.execute()
         self.assertEqual(result["phase"], "release-complete")
         self.assertEqual(result["beta_delivery"]["ci_job"]["run_attempt"], 2)
 
     def test_workflow_without_cos_job_explains_how_to_rebuild(self):
-        self.github.job = {"status": "absent"}
+        self.github.mirror_job = {"status": "absent"}
         self.fail_beta = True
         with self.assertRaisesRegex(ValueError, "publish-macos --channel beta") as caught:
             self.execute()
         self.assertNotIn("触发", str(caught.exception))
+
+    def test_failed_cos_upload_run_stops_before_public_cos_checks(self):
+        self.github.upload_runs[0].update(conclusion="failure")
+        with self.assertRaisesRegex(ValueError, "COS 上传运行失败.*gh run rerun 456 --repo ait-app/ait"):
+            self.execute()
+        self.assertEqual(self.cos_checks, [])
+        self.assertNotIn("beta-check", self.events)
+        self.assertIn("github-finalize", self.events)
+
+    def test_missing_cos_upload_run_asks_for_a_manual_dispatch(self):
+        self.github.upload_runs = []
+        with self.assertRaisesRegex(ValueError, "gh workflow run cos-upload.yml --repo ait-app/ait --ref main -f tag=v0.2.0"):
+            self.execute()
+        self.assertEqual(self.cos_checks, [])
+        self.assertNotIn("beta-check", self.events)
+
+    def test_legacy_release_run_with_inline_cos_job_needs_no_upload_run(self):
+        self.github.inline_cos = True
+        self.github.upload_runs = []
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(result["beta_delivery"]["delivered_by"], "ait release.yml cos-beta")
+        self.assertEqual(result["ci_cos_beta"]["run_id"], 123)
+        self.assertEqual(self.cos_checks, list(release.mirrored_assets(self.plan)))
 
     def test_superseded_beta_channel_still_completes(self):
         self.beta_status = "superseded"
@@ -494,8 +554,10 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertLess(self.events.index("github-finalize"), self.events.index("cos-check"))
         self.assertEqual(self.events[-1], "beta-check")
         self.assertEqual(result["beta_delivery"]["status"], "published-and-verified")
-        self.assertEqual(result["beta_delivery"]["delivered_by"], "ait release.yml cos-beta")
+        self.assertEqual(result["beta_delivery"]["delivered_by"], "ait cos-upload.yml cos-beta")
         self.assertEqual(result["ci_cos_beta"]["conclusion"], "success")
+        self.assertEqual(result["ci_cos_beta"]["run_id"], 456)
+        self.assertEqual(result["ci_cos_upload_start"]["status"], "completed")
         self.assertEqual(result["daemon_cos"][self.plan["daemon_assets"][0]]["status"], "verified")
         self.assertTrue(result["cos"]["url"].startswith("https://download.aitapp.cn/v0.2.0/"))
         self.assertNotIn("manifest:beta", self.events)
@@ -535,7 +597,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(result["beta_delivery"]["status"], "published-and-verified")
         self.assertEqual(result["android_cos"]["status"], "failed")
         self.assertIn("injected", result["android_cos"]["error"])
-        self.assertIn("gh run rerun 123 --job 77", result["android_cos"]["note"])
+        self.assertIn("gh run rerun 456 --repo ait-app/ait", result["android_cos"]["note"])
 
     def test_records_from_the_cos_default_domain_migrate_to_the_public_domain(self):
         self.execute()
@@ -608,7 +670,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn(self.plan["cos_url"], (self.web / website.SITE).read_text())
         self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
 
-    def test_promotion_waits_for_active_release_runs_before_the_stable_manifest(self):
+    def test_promotion_waits_for_active_cos_writers_before_the_stable_manifest(self):
         self.execute()
         self.github.active = [{"id": 456, "html_url": "https://github.com/ait-app/ait/actions/runs/456"}]
         self.events.clear()
@@ -865,6 +927,49 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "编排之外"):
             release.prepare_website(self.web, state, self.plan)
         self.assertEqual(unrelated.read_text(), "keep this")
+
+
+class CosUploadRunTests(unittest.TestCase):
+    """ADR-334: release.yml starts cos-upload.yml and does not wait for it."""
+
+    def test_runs_are_matched_by_run_name_and_newest_first(self):
+        github = release.GitHub()
+        runs = [{"id": 1, "display_title": "Upload v0.1.9 to COS", "head_branch": "main"},
+                {"id": 2, "display_title": "Upload v0.2.0 to COS", "head_branch": "v0.2.0"},
+                {"id": 3, "display_title": "Upload v0.2.0 to COS", "head_branch": "main"},
+                {"id": 4, "head_branch": "v0.2.0"}]
+        with patch.object(github, "api", return_value={"workflow_runs": runs}) as api:
+            self.assertEqual([run["id"] for run in github.cos_upload_runs("v0.2.0")], [4, 3, 2])
+        self.assertIn(f"actions/workflows/{release.COS_WORKFLOW}/runs?event=workflow_dispatch", api.call_args.args[0])
+
+    def test_wait_returns_the_finished_run_and_reports_progress(self):
+        github = release.GitHub()
+        queued = {"id": 456, "status": "in_progress", "conclusion": None, "run_attempt": 1,
+                  "display_title": "Upload v0.2.0 to COS"}
+        done = {**queued, "status": "completed", "conclusion": "success"}
+        seen = []
+        with patch.object(github, "api", side_effect=[{"workflow_runs": [queued]}, {"workflow_runs": [done]}]), \
+             patch.object(release.time, "sleep"):
+            run = github.wait_cos_upload({"tag": "v0.2.0"}, 30, 1, seen.append)
+        self.assertEqual(run, done)
+        self.assertEqual([item["status"] for item in seen], ["in_progress", "completed"])
+
+    def test_failed_run_names_the_rerun_command(self):
+        github = release.GitHub()
+        failed = {"id": 456, "status": "completed", "conclusion": "failure",
+                  "display_title": "Upload v0.2.0 to COS",
+                  "html_url": "https://github.com/ait-app/ait/actions/runs/456"}
+        with patch.object(github, "api", return_value={"workflow_runs": [failed]}), \
+             patch.object(release.time, "sleep"), \
+             self.assertRaisesRegex(ValueError, "gh run rerun 456 --repo ait-app/ait"):
+            github.wait_cos_upload({"tag": "v0.2.0"}, 30, 1, lambda run: None)
+
+    def test_absent_run_stops_after_the_dispatch_window(self):
+        github = release.GitHub()
+        with patch.object(github, "api", return_value={"workflow_runs": []}), \
+             patch.object(release, "COS_DISPATCH_WAIT", 0), patch.object(release.time, "sleep"), \
+             self.assertRaisesRegex(ValueError, "gh workflow run cos-upload.yml --repo ait-app/ait --ref main -f tag=v0.2.0"):
+            github.wait_cos_upload({"tag": "v0.2.0"}, 30, 1, lambda run: None)
 
 
 class GitHubRetryTests(unittest.TestCase):
