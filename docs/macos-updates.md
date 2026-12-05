@@ -1,6 +1,6 @@
 # macOS COS 目录与更新清单
 
-ait 的 `release.yml`（`cos-beta` 作业）上传并验证 COS 文件后只发布根 JSON 的 beta 通道；常规 `release run` 公开 GitHub 正式 Release、更新 GitHub Latest 并从公网复核这些结果；独立 `release promote` 才更新 COS 稳定清单、手动下载和生产入口。GitHub finalize 已包含在常规 run 中，不需要另行执行。文件名和字节与明确标签的 GitHub Release 一致，保留旧版本目录供已安装客户端获取旧 blockmap。
+ait 的 `cos-upload.yml`（`cos-beta` 作业）上传并验证 COS 文件后只发布根 JSON 的 beta 通道；常规 `release run` 公开 GitHub 正式 Release、更新 GitHub Latest 并从公网复核这些结果；独立 `release promote` 才更新 COS 稳定清单、手动下载和生产入口。GitHub finalize 已包含在常规 run 中，不需要另行执行。文件名和字节与明确标签的 GitHub Release 一致，保留旧版本目录供已安装客户端获取旧 blockmap。
 
 ```text
 latest-macos.json
@@ -25,7 +25,7 @@ DMG 供手动下载安装，ZIP 供 macOS 自动更新。当前 ait 工作流生
 
 `files/` 是 AIT Server 的路由前缀，COS 对象路径中没有这一层。安装文件不可覆盖，只有固定根 JSON 是可变指针；CI 用 `release-cos-manifest` 并发组串行写清单，本工作区 promote 另持本机全局锁。上传后失败可重试，旧版本目录保持可用。
 
-常规恢复是重跑 ait 的 `cos-beta` 作业。以下本地命令仅作手工兜底，需要先自行下载本版原始校验文件与全部 macOS 安装文件到目录（`release run` 不再下载它们；版本仅为示例）：
+常规恢复是重跑 ait 的 COS 上传运行（`gh run rerun <upload-run-id> --repo ait-app/ait`），或对已有 Release 重新启动 `gh workflow run cos-upload.yml --repo ait-app/ait --ref main -f tag=vX.Y.Z`。以下本地命令仅作手工兜底，需要先自行下载本版原始校验文件与全部 macOS 安装文件到目录（`release run` 不再下载它们；版本仅为示例）：
 
 ```sh
 ./scripts/cos publish-macos artifacts/releases/v0.2.0 --version 0.2.0

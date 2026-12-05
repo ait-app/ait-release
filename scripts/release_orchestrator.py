@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify the CI-built release and its COS beta mirror, publish GitHub Release/Latest; promote COS stable separately.
 
-ait's release.yml mirrors the Release to COS and moves channels.beta itself (cos-beta job), so this
+ait's cos-upload.yml mirrors the Release to COS and moves channels.beta itself (cos-beta job), so this
 orchestrator never downloads installers or archives: it checks GitHub digests and public COS objects."""
 
 import argparse
@@ -27,8 +27,16 @@ from workspace_config import load_workspaces
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "ait-app/ait"
 WORKFLOW = ".github/workflows/release.yml"
-# The release.yml job that mirrors the Release to COS and updates channels.beta.
+# The runs endpoints take the workflow file name; its repository path answers 404.
+WORKFLOW_FILE = WORKFLOW.rsplit("/", 1)[-1]
+# ADR-334: release.yml only starts this workflow for a stable tag; it does not wait for it.
+COS_WORKFLOW = "cos-upload.yml"
+# The cos-upload.yml job that mirrors the Release to COS and updates channels.beta.
 COS_JOB = "Mirror Release to COS and update beta channel"
+# The release.yml job that dispatches cos-upload.yml.
+COS_START_JOB = "Start COS upload workflow"
+# Seconds to wait for the dispatched upload run to appear before asking for a manual dispatch.
+COS_DISPATCH_WAIT = 300
 # Small files read locally: checksums, build source and updater metadata. Installers stay remote.
 METADATA = ("latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
 # Pauses between attempts of a read-only gh call that hit a transient network failure.
@@ -85,9 +93,9 @@ def release_plan(version, workflow="release"):
         "cos_url": base + asset,
         "workflow": workflow,
         "steps": {
-            "release": ["push-tag-and-wait-for-release-workflow-with-cos-beta", "verify-github-asset-digests",
-                        "finalize-github-release-and-latest", "verify-ci-cos-mirror-and-beta-manifest",
-                        "release-complete"],
+            "release": ["push-tag-and-wait-for-release-workflow", "verify-github-asset-digests",
+                        "finalize-github-release-and-latest", "wait-for-cos-upload-run",
+                        "verify-ci-cos-mirror-and-beta-manifest", "release-complete"],
             "stable": ["verify-existing-release", "verify-cos", "publish-stable-manifest",
                        "update-and-verify-downloads", "merge-and-deploy-website", "verify-production-entries"],
         }[workflow],
@@ -210,21 +218,67 @@ class GitHub:
                 raise ValueError("GitHub 已有更新的正式版，停止将 Latest 回退到旧版本。")
         return latest
 
-    def cos_job(self, run):
-        """The cos-beta job of the run's latest attempt; it may fail without failing the run."""
+    def job(self, run, name):
+        """A job of the run's latest attempt by name; absent when this run does not have it."""
         jobs = self.api(f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100").get("jobs", [])
-        matching = [job for job in jobs if job.get("name") == COS_JOB]
+        matching = [job for job in jobs if job.get("name") == name]
         if not matching:
-            return {"status": "absent", "note": "该构建的 release.yml 没有 cos-beta 作业。"}
+            return {"status": "absent", "run_id": run["id"], "run_url": run.get("html_url"),
+                    "note": f"该运行没有 {name} 作业。"}
         job = matching[0]
         return {"id": job["id"], "status": job["status"], "conclusion": job.get("conclusion"),
-                "url": job.get("html_url"), "run_attempt": run.get("run_attempt")}
+                "url": job.get("html_url"), "run_attempt": run.get("run_attempt"),
+                "run_id": run["id"], "run_url": run.get("html_url")}
 
-    def active_release_runs(self):
-        """release.yml runs that may still write latest-macos.json from their cos-beta job."""
+    def cos_job(self, run):
+        """The cos-beta job of the run's latest attempt; it may fail without failing the run."""
+        return self.job(run, COS_JOB)
+
+    def cos_upload_runs(self, tag):
+        """cos-upload.yml runs that mirror this tag, newest first; its run name carries the tag input."""
+        title = f"Upload {tag} to COS"
+        runs = self.api(f"actions/workflows/{COS_WORKFLOW}/runs?event=workflow_dispatch&per_page=100").get("workflow_runs", [])
+        matching = []
+        for run in runs:
+            named = run.get("display_title") or run.get("name") or ""
+            # A named run belongs to exactly one tag; only fall back to the ref when the name is missing.
+            if named.startswith("Upload ") and named.endswith(" to COS"):
+                if named == title:
+                    matching.append(run)
+            elif run.get("head_branch") == tag:
+                matching.append(run)
+        return sorted(matching, key=lambda item: item["id"], reverse=True)
+
+    def wait_cos_upload(self, plan, timeout, interval, progress):
+        """The cos-upload.yml run for this tag, finished; release.yml dispatches it without waiting."""
+        started = time.monotonic()
+        deadline = started + timeout
+        last = None
+        while time.monotonic() < deadline:
+            runs = self.cos_upload_runs(plan["tag"])
+            run = runs[0] if runs else None
+            if run is None:
+                if time.monotonic() - started >= COS_DISPATCH_WAIT:
+                    raise ValueError(f"未找到 {plan['tag']} 的 Upload to COS 运行；release.yml 的 {COS_START_JOB} 作业可能没有启动它。"
+                                     + cos_upload_hint(plan))
+            else:
+                observation = (run["id"], run["status"], run.get("conclusion"), run.get("run_attempt"))
+                if observation != last:
+                    progress(run)
+                    last = observation
+                if run["status"] == "completed":
+                    if run.get("conclusion") != "success":
+                        raise ValueError(f"ait 的 COS 上传运行失败：{run.get('html_url')}。" + cos_upload_hint(plan, run))
+                    return run
+            time.sleep(interval)
+        raise ValueError("等待 ait 的 COS 上传运行超时；重新执行同一 run 命令继续检查。")
+
+    def active_cos_writers(self):
+        """Runs that may still write latest-macos.json: release.yml and cos-upload.yml."""
         runs = []
-        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
-            runs += self.api(f"actions/workflows/release.yml/runs?status={status}&per_page=100").get("workflow_runs", [])
+        for workflow in (WORKFLOW_FILE, COS_WORKFLOW):
+            for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+                runs += self.api(f"actions/workflows/{workflow}/runs?status={status}&per_page=100").get("workflow_runs", [])
         return runs
 
     def download(self, tag, names, directory):
@@ -484,7 +538,8 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     if state.get("remote_assets") is not None and state["remote_assets"] != remote:
         raise ValueError("同版本的 GitHub 附件已被替换，停止沿用旧编排结果。")
     state.update(phase="assets-verified", sha256=digests[plan["asset"]], checksums=digests, remote_assets=remote)
-    state["ci_cos_beta"] = github.cos_job(run)
+    # ADR-334: this job only dispatches cos-upload.yml; its result is read from that run.
+    state["ci_cos_upload_start"] = github.job(run, COS_START_JOB)
     state["awaiting_confirmation"] = False
     state["github_release"] = {"draft": ready.get("draft"), "prerelease": ready.get("prerelease", False),
                                "published_at": ready.get("published_at")}
@@ -527,15 +582,52 @@ def cos_object(plan, state, name, sha256=None):
             "sha256": sha256 or state["remote_assets"][name]["digest"].removeprefix("sha256:")}
 
 
+def cos_upload_hint(plan, run=None):
+    """How to redo the COS mirror for an existing Release without rebuilding the tag."""
+    manual = f"gh workflow run cos-upload.yml --repo {REPOSITORY} --ref main -f tag={plan['tag']}"
+    # Never suggest dispatching release.yml for the same tag again: that rebuilds and resubmits mobile builds.
+    if run is not None and run.get("id"):
+        redo = (f"修复原因（例如 ait 仓库的 COS_SECRET_ID/COS_SECRET_KEY）后重跑该上传运行："
+                f"gh run rerun {run['id']} --repo {REPOSITORY}，或重新启动一次：{manual}；")
+    else:
+        redo = f"确认后用 {manual} 启动上传；"
+    return (redo + "已上传且内容一致的对象会被复用，不会重建桌面或再次提交移动端；然后重跑同版本 run。"
+            "仍失败时由维护者按 docs/macos-updates.md 的手工兜底下载本版文件，"
+            "用 ./scripts/cos upload --version-directory 与 publish-macos --channel beta 补齐。")
+
+
 def cos_job_hint(state):
     job = state.get("ci_cos_beta") or {}
-    run = (state.get("workflow") or {}).get("id")
-    if job.get("id") and run:
-        return (f"cos-beta 作业：{job.get('conclusion') or job.get('status')} {job.get('url')}。"
-                f"修复后执行 gh run rerun {run} --job {job['id']} --repo {REPOSITORY}，再重跑同版本 run。")
-    # Never suggest dispatching the same tag again: that resubmits mobile builds and clobbers the Release assets.
-    return ("该构建没有可重跑的 cos-beta 作业；由维护者按 docs/macos-updates.md 的手工兜底下载本版文件，"
-            "用 ./scripts/cos upload --version-directory 与 publish-macos --channel beta 补齐后，再重跑同版本 run。")
+    if not job.get("run_id"):
+        return cos_upload_hint({"tag": state["tag"]})
+    return (f"COS 上传运行：{job.get('conclusion') or job.get('status')} {job.get('run_url') or job.get('url')}。"
+            + cos_upload_hint({"tag": state["tag"]}, {"id": job["run_id"]}))
+
+
+def await_cos_mirror(plan, directory, state, github, args):
+    """Wait for the COS mirror before checking public objects; return what delivered it.
+
+    ADR-334 moved the mirror into cos-upload.yml, which release.yml starts without waiting for it.
+    Older runs still carry the cos-beta job inside release.yml and need no separate run.
+    """
+    inline = github.cos_job(github.api(f"actions/runs/{state['workflow']['id']}"))
+    if inline.get("status") != "absent":
+        if inline.get("conclusion") != "success":
+            raise ValueError(f"release.yml 的 cos-beta 作业未成功：{inline.get('url')}。" + cos_upload_hint(plan))
+        state["ci_cos_beta"] = inline
+        save_state(directory, state)
+        return "ait release.yml cos-beta"
+
+    def progress(run):
+        state["ci_cos_upload_run"] = {"id": run["id"], "url": run.get("html_url"), "status": run["status"],
+                                      "conclusion": run.get("conclusion"), "run_attempt": run.get("run_attempt")}
+        save_state(directory, state)
+        print(f"ait COS 上传运行：{run['status']} {run.get('conclusion') or ''} {run.get('html_url')}", flush=True)
+
+    run = github.wait_cos_upload(plan, args.wait_seconds, args.poll_seconds, progress)
+    state["ci_cos_beta"] = github.cos_job(run)
+    save_state(directory, state)
+    return "ait cos-upload.yml cos-beta"
 
 
 def verify_cos_objects(directory, state, plan):
@@ -595,8 +687,9 @@ def execute(args, github=None):
     if getattr(args, "continue_release", False):
         raise ValueError("--continue 已移除；run 自动完成正式 Release/Latest 与 COS beta，promote 单独推广 COS 稳定版。")
     plan, directory, state, _, github = prepare_artifacts(args, github)
-    print("公开 GitHub 正式 Release 并更新 Latest；随后核验 release.yml 完成的 COS beta 分发。", flush=True)
+    print("公开 GitHub 正式 Release 并更新 Latest；随后等待 ait 的 COS 上传运行并复核 COS beta 分发。", flush=True)
     finalize_github(plan, directory, state, github)
+    delivered_by = await_cos_mirror(plan, directory, state, github, args)
     verified = verify_cos_objects(directory, state, plan)
     state["phase"] = "beta-cos-verified"
     save_state(directory, state)
@@ -605,7 +698,7 @@ def execute(args, github=None):
     except ValueError as error:
         raise ValueError(f"{error}\n{cos_job_hint(state)}") from None
     state["beta_delivery"] = {"status": manifest.pop("status"), "manifest": manifest,
-                              "delivered_by": "ait release.yml cos-beta", "ci_job": state.get("ci_cos_beta"),
+                              "delivered_by": delivered_by, "ci_job": state.get("ci_cos_beta"),
                               "github_public": True, "stable_entries": "not written by run"}
     verify_android(directory, state, plan)
     state["phase"] = "release-complete"

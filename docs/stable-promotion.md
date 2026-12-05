@@ -33,7 +33,7 @@ flowchart LR
 - 重新核对源码、原生元数据、标签、工作流，以及全部附件的 GitHub digest 与 SHA256SUMS（只读取三个元数据文件）。无发布记录、标签缺失、GitHub 仍为 Draft/Prerelease 时停止，先完成 run。
 - 只读核对 GitHub 公开正式版与附件，不修改 Release/Latest；GitHub 已有更新版本不会阻止单独选择较早的 COS 稳定版。
 - 要求 release run 已核验本版 COS beta（`beta_delivery` 为 `published-and-verified` 或 `superseded`），因为稳定清单沿用 latest-mac.yml 的 sha512，由 CI 曾对实际文件核对。
-- 从公网复核 COS 六个版本对象的大小、SHA-256 元数据与单段 Range；对象缺失或不一致时停止，按报错重跑 ait 的 `cos-beta` 作业。写清单前若 ait 仍有运行中的 release.yml（其 `cos-beta` 也会改写 `latest-macos.json`，与本机锁不互斥），停止并等待其结束后重跑 promote。随后由本版 latest-mac.yml 与复核过的大小生成并发布稳定清单，更新顶层手动下载和 channels.latest，保留现有 beta/其他字段。
+- 从公网复核 COS 六个版本对象的大小、SHA-256 元数据与单段 Range；对象缺失或不一致时停止，按报错重跑该标签的 COS 上传运行或重新启动 `cos-upload.yml`。写清单前若 ait 仍有运行中的 release.yml 或 cos-upload.yml（其 `cos-beta` 也会改写 `latest-macos.json`，与本机锁不互斥），停止并等待其结束后重跑 promote。随后由本版 latest-mac.yml 与复核过的大小生成并发布稳定清单，更新顶层手动下载和 channels.latest，保留现有 beta/其他字段。
 - 更新官网全部现有文档语言的 DMG、daemon、quick-start 和内容来源，保留历史迁移链接；执行 npm ci/check/build/verify 与生成链接检查。
 - 验证服务端动态入口、版本请求、登录页测试和 bundle。动态入口通常无源码变化；旧静态入口同步 URL/版本，但不能把本地构建当作生产部署。
 - 创建官网发布分支和 PR，等待检查通过后按已验证 head 合入，等待对应提交的 Pages deploy 成功，再核对正式域名。保存提交/PR/部署进度供恢复。

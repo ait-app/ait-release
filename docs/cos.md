@@ -14,7 +14,7 @@
 
 `upload --version-directory` 上传带版本号的安装文件及伴随文件。`publish-macos` 是唯一可覆盖根目录 `latest-macos.json` 的入口：先复核版本目录文件，再从本次 builder 清单生成真实元数据并公开验证。完整顺序、服务端路由与首次上线配置见 [macOS 更新清单](macos-updates.md)。GitHub 的 `latest-mac.yml` 与 `SHA256SUMS` 保留在 Release，供生成和校验使用。
 
-常规 release 的 COS Beta 上传和 `channels.beta` 更新由 ait 的 `release.yml`（`cos-beta` 作业，使用 ait 仓库 Secrets `COS_SECRET_ID`/`COS_SECRET_KEY`）完成；本机凭据用于 promote 写稳定清单和手工兜底。手工只更新 COS Beta 时，使用 `publish-macos <产物目录> --version <版本> --channel beta`；它仅修改 `channels.beta`，保留稳定版版本、DMG 入口和 `channels.latest`。省略 `--channel` 仍按稳定版发布。
+常规 release 的 COS Beta 上传和 `channels.beta` 更新由 ait 的 `cos-upload.yml`（`cos-beta` 作业，使用 ait 仓库 Secrets `COS_SECRET_ID`/`COS_SECRET_KEY`）完成；本机凭据用于 promote 写稳定清单和手工兜底。手工只更新 COS Beta 时，使用 `publish-macos <产物目录> --version <版本> --channel beta`；它仅修改 `channels.beta`，保留稳定版版本、DMG 入口和 `channels.latest`。省略 `--channel` 仍按稳定版发布。
 
 ## 第一次准备腾讯云凭据
 
@@ -69,7 +69,7 @@ gh release download v0.2.0 --repo ait-app/ait \
   --version 0.2.0 --version-directory
 ```
 
-独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 ait 的 release.yml 自动依次上传 DMG、ZIP、两份 blockmap 与两个归档，全部验证后最后发布 beta 清单；[发布编排](ait-release.md) 只从公网复核，无需手动执行。
+独立 daemon 归档使用同一入口，文件名为 `Ait-<version>-daemon-linux-x64.tar.gz` 与 `Ait-<version>-daemon-macos-arm64.tar.gz`，同样先从该 Release 下载并核对 `SHA256SUMS`。正式发布时由 ait 的 cos-upload.yml 自动依次上传 DMG、ZIP、两份 blockmap 与两个归档，全部验证后最后发布 beta 清单；[发布编排](ait-release.md) 只从公网复核，无需手动执行。
 
 成功时输出 `uploaded` 或 `already-present`、完整 URL、大小和 SHA-256。将这些信息记入本次发布报告，并按 [AGENTS.md](../AGENTS.md) 更新对应下载链接。
 
