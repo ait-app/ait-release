@@ -12,6 +12,7 @@ import re
 import shlex
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 CREDENTIAL_NAMES = ("COS_SECRET_ID", "COS_SECRET_KEY", "COS_TOKEN")
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
+PUBLIC_RETRY_DELAYS = (1, 2, 4)
 
 
 def target():
@@ -129,18 +131,34 @@ def require_same_object(headers, plan):
         raise ValueError("COS 对象大小或 SHA-256 元数据不一致；保留现有对象，请核查文件或使用新版本。")
 
 
+def urlopen_public(request, timeout=30, opener=None):
+    """Open a read-only public URL, retrying transient network, 429 and 5xx errors."""
+    open_url = opener or urllib.request.urlopen
+    for delay in (*PUBLIC_RETRY_DELAYS, None):
+        try:
+            return open_url(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            if (error.code != 429 and not 500 <= error.code < 600) or delay is None:
+                raise
+            error.close()
+        except (urllib.error.URLError, TimeoutError):
+            if delay is None:
+                raise
+        time.sleep(delay)
+
+
 def check_public_url(plan):
     # Without a local "file" (objects the ait release workflow mirrored), the size and SHA-256
     # metadata stand in for the byte comparison; the Range response must still be one byte.
     name = plan["key"].rsplit("/", 1)[-1]
     request = urllib.request.Request(plan["url"], method="HEAD")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urlopen_public(request, timeout=30) as response:
             if response.status != 200:
                 raise ValueError(f"COS 对象 {name} 的匿名 HEAD 未返回 200；请检查下载权限。")
             require_same_object(dict(response.headers), plan)
         request = urllib.request.Request(plan["url"], headers={"Range": "bytes=0-0"})
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urlopen_public(request, timeout=30) as response:
             served = response.read(2)
             if plan.get("file"):
                 with Path(plan["file"]).open("rb") as local:
@@ -152,7 +170,7 @@ def check_public_url(plan):
                 raise ValueError(f"COS 对象 {name} 的匿名单段 Range 下载校验失败。")
     except urllib.error.HTTPError as error:
         raise ValueError(f"COS 对象 {name} 的公开下载检查失败（HTTP {error.code}）；请检查对象与下载权限后重试。") from None
-    except urllib.error.URLError:
+    except (urllib.error.URLError, TimeoutError):
         raise ValueError(f"COS 对象 {name} 的公开下载检查无法连接；网络恢复后可重试。") from None
 
 

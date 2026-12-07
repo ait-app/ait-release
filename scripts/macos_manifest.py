@@ -199,7 +199,7 @@ def read_current(client, service_error, bucket):
 
 
 def check_public(url, body):
-    with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as response:
+    with cos.urlopen_public(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30, opener=urlopen) as response:
         if response.status != 200 or response.read(LIMIT + 1) != body:
             raise ValueError("COS 清单公开内容验证失败。")
         if response.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
@@ -216,11 +216,11 @@ def verify_beta(directory, version, verified):
     """Read-only check that the public pointer's beta channel names this release's updater files."""
     url = f"{cos.public_base()}/{KEY}"
     try:
-        with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30) as response:
+        with cos.urlopen_public(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30, opener=urlopen) as response:
             status, body = response.status, response.read(LIMIT + 1)
     except HTTPError as error:
         raise ValueError(f"读取公开 COS 清单失败（HTTP {error.code}）。") from None
-    except URLError:
+    except (URLError, TimeoutError):
         raise ValueError("读取公开 COS 清单无法连接；网络恢复后可重试。") from None
     if status != 200 or len(body) > LIMIT:
         raise ValueError("公开 COS 清单不可读或超过 16 KiB。")

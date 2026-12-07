@@ -42,7 +42,7 @@ ait、ait-server、ait-web 三个仓库的任何代码修改，都必须在 Ait 
 4. ait 工作流在 Draft 阶段完成 COS 上传与 beta 清单；编排先以 GitHub digest 验证产物和来源，再公开 GitHub 正式 Release 并更新 Latest，最后复核 COS 文件与 beta 清单。稳定推广时复核同批 COS 对象后更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
 5. 常规 release 交付版本、源码、GitHub 正式版/Latest、COS Beta 地址和摘要，标明 COS 稳定清单及下载入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
 
-自动化发布（定时任务）由 M4 驱动；编排、CI 或 COS 复核出现无法自动恢复的问题时，交给顾问模型 agy（antigravity）的 Gemini 4 Neon（`gemini-4-neon`，极高推理）处理并继续同一版本，不换版本、不为同一标签重建 `release.yml`；仍无法解决时记录状态与阻塞点后停止。
+自动化发布（定时任务）由 M4 驱动。对外部 API/网络瞬时失败（GitHub 429/5xx、超时、非 JSON）、provider 瞬时 RPC 错误、`cos-upload.yml` 跨海上传超时和明显的单次偶发 CI 抖动，先按编排脚本与定时任务约定的有界重试/常规恢复处理（例如重跑同版本 `run`、重跑失败的 `cos-upload.yml` 或失败 CI 作业）；仅在出现**确定性错误**（版本/状态冲突、digest/签名/校验失败、4xx 鉴权或策略错误）、**仓库本身的代码/构建/测试/编排缺陷**，或瞬时故障耗尽重试上限仍未恢复时，才交给顾问模型 agy（antigravity）的 Gemini 4 Neon（`gemini-4-neon`，极高推理）处理并继续同一版本，不换版本、不为同一标签重建 `release.yml`；仍无法解决时记录状态与阻塞点后停止。
 
 ## 平台访问
 

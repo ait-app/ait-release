@@ -41,6 +41,8 @@ COS_DISPATCH_WAIT = 300
 METADATA = ("latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
 # Pauses between attempts of a read-only gh call that hit a transient network or 5xx failure.
 GH_RETRY_DELAYS = (1, 2, 4)
+# Consecutive transient poll errors tolerated in long-running wait loops before stopping.
+POLL_TRANSIENT_LIMIT = 3
 # GitHub 5xx JSON payloads can omit the status field; match those messages as a fallback.
 TRANSIENT_GH_MESSAGES = frozenset({
     "Server Error",
@@ -78,12 +80,23 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
-def release_plan(version, workflow="release"):
+def resolve_workspaces(ait_directory=None):
+    """config.toml 的工作区；--ait-directory 可把 ait 指向本次发布的隔离工作区。"""
+    workspaces = load_workspaces(ROOT)
+    if ait_directory:
+        path = Path(ait_directory).expanduser()
+        if not path.is_dir():
+            raise ValueError(f"--ait-directory 指向的目录不存在：{path}")
+        workspaces["ait"] = path.resolve()
+    return workspaces
+
+
+def release_plan(version, workflow="release", ait_directory=None):
     if workflow == "beta":  # Compatibility with the previous COS-beta plan name.
         workflow = "release"
     version = version.removeprefix("v")
     website.stable_version(version)
-    workspaces = load_workspaces(ROOT)
+    workspaces = resolve_workspaces(ait_directory)
     target = cos_upload.target()
     asset = f"Ait-{version}-macos-arm64.dmg"
     if target["key_prefix"]:
@@ -166,6 +179,10 @@ def validate_build_info(info, plan, source_commit):
     return int(match[1])
 
 
+class TransientGitHubError(ValueError):
+    """A read-only GitHub CLI call failed repeatedly with a transient network, 429 or 5xx error."""
+
+
 def retry_gh(arguments, transient, failure):
     """Repeat a read-only gh call while its outcome is unknown, a bounded number of times."""
     for delay in (*GH_RETRY_DELAYS, None):
@@ -176,8 +193,10 @@ def retry_gh(arguments, transient, failure):
             time.sleep(delay)
     detail = (result.stderr or "").strip()
     reason = failure(result) if callable(failure) else failure
-    raise ValueError(f"{reason}已尝试 {len(GH_RETRY_DELAYS) + 1} 次（重试 {len(GH_RETRY_DELAYS)} 次），"
-                     f"请检查网络和 gh 登录。\n{detail}".rstrip())
+    raise TransientGitHubError(
+        f"{reason}已尝试 {len(GH_RETRY_DELAYS) + 1} 次（重试 {len(GH_RETRY_DELAYS)} 次），"
+        f"请检查网络和 gh 登录。\n{detail}".rstrip()
+    )
 
 
 def api_http_status(result, value=None):
@@ -192,7 +211,7 @@ def api_http_status(result, value=None):
 
 
 def transient_api_result(result):
-    """Return True when a read-only gh api call hit non-JSON output or a transient 5xx error."""
+    """Return True when a read-only gh api call hit non-JSON output or a transient 429/5xx error."""
     try:
         value = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -201,7 +220,7 @@ def transient_api_result(result):
         return False
     status = api_http_status(result, value)
     if status is not None:
-        return 500 <= status < 600
+        return status == 429 or 500 <= status < 600
     return isinstance(value, dict) and value.get("message") in TRANSIENT_GH_MESSAGES
 
 
@@ -296,8 +315,19 @@ class GitHub:
         started = time.monotonic()
         deadline = started + timeout
         last = None
+        transient_errors = 0
         while time.monotonic() < deadline:
-            runs = self.cos_upload_runs(plan["tag"])
+            try:
+                runs = self.cos_upload_runs(plan["tag"])
+            except TransientGitHubError as error:
+                transient_errors += 1
+                if transient_errors > POLL_TRANSIENT_LIMIT:
+                    raise
+                print(f"轮询 COS 上传状态遇到瞬时错误（{transient_errors}/{POLL_TRANSIENT_LIMIT}），下轮重试：{error}",
+                      flush=True)
+                time.sleep(interval)
+                continue
+            transient_errors = 0
             run = runs[0] if runs else None
             if run is None:
                 if time.monotonic() - started >= COS_DISPATCH_WAIT:
@@ -334,25 +364,36 @@ class GitHub:
         deadline = time.monotonic() + timeout
         names = release_assets(plan)
         last = None
+        transient_errors = 0
         while time.monotonic() < deadline:
-            release = self.release(plan["tag"])
-            complete = release is not None and all(
-                sum(asset["name"] == name and asset.get("size", 0) > 0 for asset in release.get("assets", [])) == 1
-                for name in names
-            )
-            if complete:
-                asset_fingerprint(release, names)
-                with tempfile.TemporaryDirectory(dir=directory) as temporary:
-                    self.download(plan["tag"], ["BUILD-INFO.json"], Path(temporary))
-                    info = json.loads((Path(temporary) / "BUILD-INFO.json").read_text())
-                run_id = validate_build_info(info, plan, source_commit)
-                run = self.api(f"actions/runs/{run_id}")
-            else:
-                runs = self.api(f"actions/workflows/release.yml/runs?head_sha={source_commit}&per_page=100")["workflow_runs"]
-                candidates = [run for run in runs if
-                              (not rebuild and run.get("head_branch") == plan["tag"] and run.get("event") == "push")
-                              or (rebuild and run.get("event") == "workflow_dispatch")]
-                run = max(candidates, key=lambda item: item["id"]) if candidates else None
+            try:
+                release = self.release(plan["tag"])
+                complete = release is not None and all(
+                    sum(asset["name"] == name and asset.get("size", 0) > 0 for asset in release.get("assets", [])) == 1
+                    for name in names
+                )
+                if complete:
+                    asset_fingerprint(release, names)
+                    with tempfile.TemporaryDirectory(dir=directory) as temporary:
+                        self.download(plan["tag"], ["BUILD-INFO.json"], Path(temporary))
+                        info = json.loads((Path(temporary) / "BUILD-INFO.json").read_text())
+                    run_id = validate_build_info(info, plan, source_commit)
+                    run = self.api(f"actions/runs/{run_id}")
+                else:
+                    runs = self.api(f"actions/workflows/release.yml/runs?head_sha={source_commit}&per_page=100")["workflow_runs"]
+                    candidates = [run for run in runs if
+                                  (not rebuild and run.get("head_branch") == plan["tag"] and run.get("event") == "push")
+                                  or (rebuild and run.get("event") == "workflow_dispatch")]
+                    run = max(candidates, key=lambda item: item["id"]) if candidates else None
+            except TransientGitHubError as error:
+                transient_errors += 1
+                if transient_errors > POLL_TRANSIENT_LIMIT:
+                    raise
+                print(f"轮询构建状态遇到瞬时错误（{transient_errors}/{POLL_TRANSIENT_LIMIT}），下轮重试：{error}",
+                      flush=True)
+                time.sleep(interval)
+                continue
+            transient_errors = 0
             if run is not None:
                 if run.get("head_sha") != source_commit or run.get("path", "").split("@")[0] != WORKFLOW:
                     raise ValueError("Release 工作流的源 commit 或工作流文件不匹配。")
@@ -381,6 +422,17 @@ class GitHub:
                 or not published.get("published_at") or latest.get("tag_name") != plan["tag"]):
             raise ValueError("GitHub 正式 Release 或 Latest 尚未完成，请重跑 run。")
         return published
+
+
+def source_workspace_record(directory, workspace_id=None):
+    """Where the verified source was read from. Provenance only: the gate stays commit-addressed.
+
+    Ait workspace ids (wks_...) cannot be derived from the worktree path, so the id is a declared
+    value; path, branch and HEAD are read from the checkout itself.
+    """
+    path = Path(directory)
+    return {"path": str(path), "branch": git(path, "branch", "--show-current") or None,
+            "head": git(path, "rev-parse", "HEAD"), "id": workspace_id}
 
 
 def verify_source(directory, commit, tag, output):
@@ -487,7 +539,7 @@ def migrate_legacy_cos_urls(state, plan):
 
 
 def prepare_artifacts(args, github=None, *, promotion=False):
-    plan = release_plan(args.version, "stable" if promotion else "release")
+    plan = release_plan(args.version, "stable" if promotion else "release", getattr(args, "ait_directory", None))
     directory = ROOT / "artifacts/releases" / plan["tag"]
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / "state.json"
@@ -532,6 +584,10 @@ def prepare_artifacts(args, github=None, *, promotion=False):
         raise ValueError("远端标签指向其他 commit，保留已有标签并停止。")
     git(ait, "merge-base", "--is-ancestor", source, "origin/main")
     verify_source(ait, source, plan["tag"], directory / "version-check")
+    # Keep a previously declared id when a resume does not repeat the flag.
+    previous = state.get("source_workspace") or {}
+    state["source_workspace"] = source_workspace_record(
+        ait, getattr(args, "source_workspace_id", None) or previous.get("id"))
     state["source_commit"] = source
     write_json(state_path, state)
 
@@ -759,6 +815,11 @@ def main():
     for name in ("plan", "run", "promote", "status"):
         child = commands.add_parser(name)
         child.add_argument("version", help="明确的正式版本号，例如 0.2.0")
+        child.add_argument("--ait-directory",
+                            help="可选：本次发布使用的 ait 工作区目录，覆盖 config.toml 的 workspaces.ait")
+        if name in ("run", "promote"):
+            child.add_argument("--source-workspace-id",
+                                help="可选：记录本次发布源码工作区的 Ait workspace id（wks_…），仅作溯源")
         if name == "plan":
             child.add_argument("--workflow", choices=("release", "beta", "stable"), default="release")
         if name in ("run", "promote"):
@@ -770,7 +831,8 @@ def main():
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
-    plan = release_plan(args.version, getattr(args, "workflow", "stable" if args.action == "promote" else "release"))
+    plan = release_plan(args.version, getattr(args, "workflow", "stable" if args.action == "promote" else "release"),
+                        getattr(args, "ait_directory", None))
     if args.action == "plan":
         result = {"status": "plan-only", **plan}
     elif args.action == "status":

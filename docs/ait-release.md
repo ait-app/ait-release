@@ -33,7 +33,7 @@ Draft 是构建期间的中间状态，CI 在 Draft 阶段完成 COS Beta。校�
 ./scripts/release status 0.2.2
 ```
 
-版本号仅为示例。`plan` 离线预览；`run` 执行常规流程；`status` 读取上次记录。旧命令中的 `--required-assets` 仍被接受但不再有作用（已无产物下载）。GitHub finalize 已合入 run，旧独立 `finalize` 命令、`--workflow github`、`--continue` 和三文件 `--installers-only` 已移除。
+版本号仅为示例。`plan` 离线预览；`run` 执行常规流程；`status` 读取上次记录。`--ait-directory <目录>` 可把本次发布的 ait 工作区指向隔离 worktree，覆盖 `config.toml` 的 `workspaces.ait`（仍检查 origin、干净工作树和 `merge-base`）；`run`/`promote` 的 `--source-workspace-id <wks_…>` 只把 Ait workspace id 记入 `state.json` 的 `source_workspace` 作溯源，Ait 的 id 无法从路径推导，路径、分支和 HEAD 由脚本自己读取。旧命令中的 `--required-assets` 仍被接受但不再有作用（已无产物下载）。GitHub finalize 已合入 run，旧独立 `finalize` 命令、`--workflow github`、`--continue` 和三文件 `--installers-only` 已移除。
 
 ## 构建、校验与分发
 
@@ -48,11 +48,11 @@ Draft 是构建期间的中间状态，CI 在 Draft 阶段完成 COS Beta。校�
 
 GitHub 与 COS 是独立服务，失败时可能已有部分结果公开。COS 复核失败时，错误信息给出上传运行的结论、地址及重跑命令 `gh run rerun <upload-run-id> --repo ait-app/ait`；修复原因（例如 ait 仓库的 `COS_SECRET_ID`/`COS_SECRET_KEY`）后重跑该上传运行，或用 `gh workflow run cos-upload.yml --repo ait-app/ait --ref main -f tag=v<version>` 重新启动一次，再重跑同版本 run，编排会等待新的运行结束再复核。已上传且内容一致的对象会被复用；重跑不移动标签，不覆盖不同内容。任何情况下都不要为同一标签重新触发 release.yml（会重建桌面、再次提交移动端并覆盖 Release 附件）；上传运行无法修复时，由维护者按 [手工兜底](macos-updates.md#清单来源与发布顺序) 下载本版文件，用 `./scripts/cos upload --version-directory` 与 `publish-macos --channel beta` 补齐，再重跑同版本 run。
 
-自动化发布（定时任务）由 M4 驱动；无法自动恢复的问题（版本核对、版本 PR、编排、CI 或 COS 复核）交给顾问模型 agy（antigravity）的 Gemini 4 Neon（`gemini-4-neon`，极高推理）处理，再继续同一版本；不换版本、不为同一标签重建 release.yml。
+自动化发布（定时任务）由 M4 驱动。遇到外部 API/网络瞬时失败（GitHub 429/5xx、超时、非 JSON）、provider 瞬时 RPC 报错、`cos-upload.yml` 跨海上传超时或偶发 CI 抖动时，先在有界次数内自行重试/常规恢复（同版本 `run` 恢复、`gh run rerun` 重跑上传或失败作业，必要时按兜底补齐 COS 对象）；仅在确定性错误（版本核对不一致、标签/附件冲突、校验失败、4xx 权限/凭据问题）、仓库本身的代码/构建/测试/编排脚本问题，或瞬时故障耗尽重试后仍无法恢复时，才交给顾问模型 agy（antigravity）的 Gemini 4 Neon（`gemini-4-neon`，极高推理）处理并继续同一版本；不换版本、不为同一标签重建 release.yml。
 
 ## 恢复与重建
 
-状态和元数据位于 `artifacts/releases/v<version>/`，已被 Git 忽略。状态分别记录 `github_finalization`、`ci_cos_beta`、`beta_delivery` 与 `promotion`，报告提供统一的 `resume_command` 和独立 `promote_command`。旧 Draft/Prerelease/github-finalized/beta-complete 记录重跑 run 后完成 GitHub 正式版/Latest 并复核 COS Beta；旧 finalize_command 会移除，历史继续授权不触发 COS 稳定推广。
+状态和元数据位于 `artifacts/releases/v<version>/`，已被 Git 忽略。`state.json` 的 `source_workspace` 记录本次校验读取的 ait 工作区（`path`、`branch`、`head` 与可选 `id`）；版本闸门仍按锁定的 source commit 取文件，不读该工作树。状态分别记录 `github_finalization`、`ci_cos_beta`、`beta_delivery` 与 `promotion`，报告提供统一的 `resume_command` 和独立 `promote_command`。旧 Draft/Prerelease/github-finalized/beta-complete 记录重跑 run 后完成 GitHub 正式版/Latest 并复核 COS Beta；旧 finalize_command 会移除，历史继续授权不触发 COS 稳定推广。
 
 旧记录的附件指纹若含 Linux DEB，只比较新旧记录共有的附件；旧版本目录中已下载的安装包不再使用，可自行清理。
 

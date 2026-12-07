@@ -164,6 +164,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.ait = self.parent / "client source"
         self.web = self.parent / "website checkout"
         self.server = self.parent / "server"
+        self.origins = {self.ait: "ait", self.web: "ait-web", self.server: "ait-server"}
         (self.root / "config.toml").write_text(
             '[workspaces]\nait = "../client source"\nait-server = "../server"\nait-web = "../website checkout"\n'
         )
@@ -197,7 +198,7 @@ class ReleaseFlowTests(unittest.TestCase):
 
     def git(self, directory, *arguments):
         if arguments == ("remote", "get-url", "origin"):
-            name = {self.ait: "ait", self.web: "ait-web", self.server: "ait-server"}[directory]
+            name = self.origins[directory]
             return release.REPOS[name] + ".git"
         if arguments == ("branch", "--show-current"):
             return "master" if directory == self.server else "main"
@@ -536,6 +537,42 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.plan["workflow"], "release")
         self.assertNotIn("pause-before-finalize", self.plan["steps"])
         self.assertNotIn("website_checks", self.plan)
+
+    def test_ait_directory_override_is_used_and_recorded_as_source_workspace(self):
+        other = self.parent / "release workspace"
+        other.mkdir()
+        self.origins[other] = "ait"
+        self.args.ait_directory = other
+        self.args.source_workspace_id = "wks_076252338843cd00"
+        result = self.execute()
+        self.assertEqual(result["phase"], "release-complete")
+        self.assertEqual(result["source_workspace"], {"path": str(other), "branch": "main", "head": SHA,
+                                                      "id": "wks_076252338843cd00"})
+
+    def test_recorded_workspace_id_survives_a_resume_without_the_flag(self):
+        self.args.source_workspace_id = "wks_1"
+        self.execute()
+        del self.args.source_workspace_id
+        result = self.execute()
+        self.assertEqual(result["source_workspace"]["id"], "wks_1")
+
+    def test_plan_uses_the_ait_directory_override_and_rejects_a_missing_path(self):
+        other = self.parent / "release workspace"
+        other.mkdir()
+        self.assertEqual(release.release_plan("0.2.0", ait_directory=other)["ait_directory"], str(other))
+        with self.assertRaisesRegex(ValueError, "ait-directory"):
+            release.release_plan("0.2.0", ait_directory=self.parent / "missing")
+
+    def test_cli_accepts_the_workspace_flags(self):
+        other = self.parent / "release workspace"
+        other.mkdir()
+        with patch.object(sys, "argv", ["release", "run", "0.2.0", "--ait-directory", str(other),
+                                        "--source-workspace-id", "wks_1"]), \
+             patch.object(release, "execute", return_value={}) as run, \
+             contextlib.redirect_stdout(io.StringIO()):
+            release.main()
+        self.assertEqual(run.call_args.args[0].ait_directory, str(other))
+        self.assertEqual(run.call_args.args[0].source_workspace_id, "wks_1")
 
     def test_default_run_publishes_formal_latest_and_verifies_ci_cos_beta_without_stable_side_effects(self):
         del self.args.continue_release
@@ -1014,6 +1051,7 @@ class GitHubRetryTests(unittest.TestCase):
             self.result('{"message": "Server Error"}', 1, "gh: Server Error (HTTP 502)"),
             self.result('{"message": "Server Error"}', 1),
             self.result('{"status": "503", "message": "Service Unavailable"}', 1),
+            self.result('{"status": "429", "message": "API rate limit exceeded"}', 1, "gh: API rate limit exceeded (HTTP 429)"),
         )
         for failure in cases:
             with self.subTest(stdout=failure.stdout, stderr=failure.stderr):
@@ -1030,6 +1068,62 @@ class GitHubRetryTests(unittest.TestCase):
         self.assertIn("HTTP 500", error)
         self.assertEqual(command.call_count, 4)
         self.assertEqual([item.args[0] for item in sleep.call_args_list], [1, 2, 4])
+
+    def test_wait_cos_upload_tolerates_transient_poll_errors_and_resets_counter(self):
+        github = release.GitHub()
+        queued = {"id": 456, "status": "in_progress", "conclusion": None, "run_attempt": 1,
+                  "display_title": "Upload v0.2.0 to COS"}
+        done = {**queued, "status": "completed", "conclusion": "success"}
+        transient = release.TransientGitHubError("GitHub API 请求失败：502 Server Error")
+        side_effects = [
+            transient, transient,
+            {"workflow_runs": [queued]},
+            transient, transient,
+            {"workflow_runs": [done]},
+        ]
+        with patch.object(github, "api", side_effect=side_effects), \
+             patch.object(release.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            run = github.wait_cos_upload({"tag": "v0.2.0"}, 30, 1, lambda item: None)
+        self.assertEqual(run, done)
+
+    def test_wait_cos_upload_stops_after_consecutive_transient_limit_or_deterministic_error(self):
+        github = release.GitHub()
+        transient = release.TransientGitHubError("GitHub API 请求失败：503 Service Unavailable")
+        with patch.object(github, "api", side_effect=[transient] * (release.POLL_TRANSIENT_LIMIT + 1)) as api, \
+             patch.object(release.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             self.assertRaises(release.TransientGitHubError):
+            github.wait_cos_upload({"tag": "v0.2.0"}, 30, 1, lambda item: None)
+        self.assertEqual(api.call_count, release.POLL_TRANSIENT_LIMIT + 1)
+
+        with patch.object(github, "api", side_effect=ValueError("GitHub API 请求失败：403 Forbidden")) as api, \
+             patch.object(release.time, "sleep") as sleep, \
+             self.assertRaisesRegex(ValueError, "403 Forbidden"):
+            github.wait_cos_upload({"tag": "v0.2.0"}, 30, 1, lambda item: None)
+        self.assertEqual(api.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_wait_ready_tolerates_transient_poll_errors_and_fails_immediately_on_4xx(self):
+        github = release.GitHub()
+        plan = {"tag": "v0.2.0", "version": "0.2.0",
+                "macos_assets": ["Ait-0.2.0-macos-arm64.dmg"], "daemon_assets": []}
+        transient = release.TransientGitHubError("GitHub API 请求失败：500 Server Error")
+        failed = {"id": 2, "head_branch": "v0.2.0", "event": "push", "head_sha": SHA,
+                  "path": release.WORKFLOW, "status": "completed", "conclusion": "failure",
+                  "html_url": "https://github.com/ait-app/ait/actions/runs/2"}
+        with patch.object(github, "release", side_effect=[transient, transient, None]), \
+             patch.object(github, "api", return_value={"workflow_runs": [failed]}), \
+             patch.object(release.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             self.assertRaisesRegex(ValueError, "发布构建失败"):
+            github.wait_ready(plan, SHA, Path("."), 30, 1, lambda run: None)
+
+        with patch.object(github, "release", side_effect=ValueError("GitHub API 请求失败：401 Bad credentials")), \
+             patch.object(release.time, "sleep") as sleep, \
+             self.assertRaisesRegex(ValueError, "401 Bad credentials"):
+            github.wait_ready(plan, SHA, Path("."), 30, 1, lambda run: None)
+        sleep.assert_not_called()
 
     def test_api_missing_404_returns_none_even_after_a_retry(self):
         not_found = self.result('{"status": "404", "message": "Not Found"}', 1)

@@ -199,6 +199,30 @@ class RemoteManifestTests(ManifestFixture):
         self.assertEqual((result["beta"], result["stable"]), ("0.1.8", "0.1.7"))
         self.assertEqual(expected["files"][0]["url"], "files/v0.1.8/" + self.info["files"][0]["url"])
 
+    def test_verify_beta_retries_transient_http_errors_and_fails_fast_on_404(self):
+        expected = manifest.channel_info(self.directory, "0.1.8", self.remote, hash_files=False)
+        body = json.dumps(self.beta_manifest(expected)).encode()
+        response = Mock(status=200)
+        response.read.return_value = body
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        transient_502 = manifest.HTTPError("https://download.aitapp.cn/latest-macos.json", 502, "Bad Gateway", {}, None)
+        with patch.object(manifest, "urlopen", side_effect=[manifest.URLError("timeout"), transient_502, response]) as opening, \
+             patch.object(cos.time, "sleep") as sleep:
+            result = manifest.verify_beta(self.directory, "0.1.8", self.remote)
+        self.assertEqual(result["status"], "published-and-verified")
+        self.assertEqual(opening.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+        not_found = manifest.HTTPError("https://download.aitapp.cn/latest-macos.json", 404, "Not Found", {}, None)
+        with patch.object(manifest, "urlopen", side_effect=not_found) as opening, \
+             patch.object(cos.time, "sleep") as sleep, \
+             self.assertRaisesRegex(ValueError, "HTTP 404"):
+            manifest.verify_beta(self.directory, "0.1.8", self.remote)
+        not_found.close()
+        self.assertEqual(opening.call_count, 1)
+        sleep.assert_not_called()
+
     def test_stale_or_mismatched_beta_channel_fails_and_newer_is_superseded(self):
         expected = manifest.channel_info(self.directory, "0.1.8", self.remote, hash_files=False)
         for beta, pattern in (({"version": "0.1.7"}, "尚未指向"), ({}, "尚未指向"),

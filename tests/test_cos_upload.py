@@ -166,9 +166,30 @@ class CosUploadTests(unittest.TestCase):
 
     def test_private_download_is_a_failed_verification(self):
         error = cos.urllib.error.HTTPError(self.plan["url"], 403, "Forbidden", {}, None)
-        with patch.object(cos.urllib.request, "urlopen", side_effect=error), self.assertRaisesRegex(ValueError, "403"):
+        with patch.object(cos.urllib.request, "urlopen", side_effect=error) as opening, \
+             patch.object(cos.time, "sleep") as sleep, \
+             self.assertRaisesRegex(ValueError, "403"):
             cos.check_public_url(self.plan)
         error.close()
+        self.assertEqual(opening.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_public_download_retries_transient_errors_then_succeeds(self):
+        head = Mock()
+        head.status, head.headers = 200, self.headers
+        partial = Mock()
+        partial.status, partial.headers = 206, {"Content-Range": f"bytes 0-0/{self.plan['size']}"}
+        partial.read.return_value = self.file.read_bytes()[:1]
+        for response in (head, partial):
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+        transient_503 = cos.urllib.error.HTTPError(self.plan["url"], 503, "Service Unavailable", {}, None)
+        with patch.object(cos.urllib.request, "urlopen",
+                          side_effect=[cos.urllib.error.URLError("reset"), head, transient_503, partial]) as opening, \
+             patch.object(cos.time, "sleep") as sleep:
+            cos.check_public_url(self.plan)
+        self.assertEqual(opening.call_count, 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 1])
 
     def test_public_download_checks_single_range_and_actual_byte(self):
         head = Mock()
