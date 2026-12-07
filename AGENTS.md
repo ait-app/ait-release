@@ -21,6 +21,14 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 
 解析配置后，进入对应目录或用 `git -C <目录>` 执行仓库操作。改动前读取目标仓库及目标子目录的 `AGENTS.md`。本发布工具的配置、凭据和产物目录均相对本仓库根目录定位；`config.toml` 为本机配置，已被 Git 忽略。
 
+## 代码修改约定
+
+ait、ait-server、ait-web 三个仓库的任何代码修改，都必须在 Ait 中为对应仓库新建的工作区里完成：用 `workspace_create`（`isolation=worktree`、`baseBranch=<该仓库默认分支>`、标题写明本次改动）创建工作区，再在该工作区内编辑、提交并开 PR。本仓库 ait-realease 例外：发布协调脚本、配置与文档可直接在本 checkout 修改。
+
+禁止隐式地绕开工作区改代码：不要直接改各仓库的主 checkout，不要把仓库克隆或复制到临时文件夹（`mktemp`、`/tmp`、随手新建的目录）后再改，也不要在临时目录里生成补丁再套回仓库。
+
+只读操作不需要工作区：读取文件、搜索代码、`git status`/`git remote -v`、查看远端与发布状态可以直接在配置的目录执行。确实需要中间产物时，只允许放在不进入任何仓库的临时位置，并在交付时说明路径与清理方式。
+
 ## 开始一次 release
 
 常规发布范围为 ait 桌面、GitHub 正式 Release/Latest 和 COS beta。COS 稳定版推广另包含 ait-web 和 ait-server 下载入口。只有用户对本次发布明确要求 iOS 或 Android 时，才执行对应移动端构建与提交；通用 release 请求和历史移动端发布安排不构成授权。
