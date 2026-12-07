@@ -1002,11 +1002,34 @@ class GitHubRetryTests(unittest.TestCase):
 
     def test_api_real_error_fails_immediately(self):
         _, error, command, sleep = self.call(
-            [self.result('{"status": "500", "message": "Server Error"}', 1)],
+            [self.result('{"status": "403", "message": "Forbidden"}', 1, "gh: Forbidden (HTTP 403)")],
             lambda github: github.api("releases/latest", missing=True))
-        self.assertEqual(error, "GitHub API 请求失败：500 Server Error")
+        self.assertEqual(error, "GitHub API 请求失败：403 Forbidden")
         self.assertEqual(command.call_count, 1)
         sleep.assert_not_called()
+
+    def test_api_retries_transient_5xx_json_errors_then_succeeds(self):
+        cases = (
+            self.result('{"status": "500", "message": "Server Error"}', 1, "gh: Server Error (HTTP 500)"),
+            self.result('{"message": "Server Error"}', 1, "gh: Server Error (HTTP 502)"),
+            self.result('{"message": "Server Error"}', 1),
+            self.result('{"status": "503", "message": "Service Unavailable"}', 1),
+        )
+        for failure in cases:
+            with self.subTest(stdout=failure.stdout, stderr=failure.stderr):
+                value, error, command, sleep = self.call(
+                    [failure, self.result('{"id": 1}')], lambda github: github.api("releases/latest"))
+                self.assertEqual((value, error, command.call_count), ({"id": 1}, None, 2))
+                sleep.assert_called_once_with(1)
+
+    def test_api_stops_after_bounded_attempts_on_persistent_5xx_json(self):
+        _, error, command, sleep = self.call(
+            [self.result('{"message": "Server Error"}', 1, "gh: Server Error (HTTP 500)")] * 4,
+            lambda github: github.api("releases/latest"))
+        self.assertRegex(error, "GitHub API 请求失败：500 Server Error，已尝试 4 次（重试 3 次）")
+        self.assertIn("HTTP 500", error)
+        self.assertEqual(command.call_count, 4)
+        self.assertEqual([item.args[0] for item in sleep.call_args_list], [1, 2, 4])
 
     def test_api_missing_404_returns_none_even_after_a_retry(self):
         not_found = self.result('{"status": "404", "message": "Not Found"}', 1)
