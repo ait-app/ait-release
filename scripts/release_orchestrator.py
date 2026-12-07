@@ -39,8 +39,16 @@ COS_START_JOB = "Start COS upload workflow"
 COS_DISPATCH_WAIT = 300
 # Small files read locally: checksums, build source and updater metadata. Installers stay remote.
 METADATA = ("latest-mac.yml", "SHA256SUMS", "BUILD-INFO.json")
-# Pauses between attempts of a read-only gh call that hit a transient network failure.
+# Pauses between attempts of a read-only gh call that hit a transient network or 5xx failure.
 GH_RETRY_DELAYS = (1, 2, 4)
+# GitHub 5xx JSON payloads can omit the status field; match those messages as a fallback.
+TRANSIENT_GH_MESSAGES = frozenset({
+    "Server Error",
+    "Internal Server Error",
+    "Bad Gateway",
+    "Service Unavailable",
+    "Gateway Timeout",
+})
 REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web",
          "ait-server": "https://cnb.cool/ait-app/ait-server"}
 
@@ -167,26 +175,60 @@ def retry_gh(arguments, transient, failure):
         if delay is not None:
             time.sleep(delay)
     detail = (result.stderr or "").strip()
-    raise ValueError(f"{failure}已尝试 {len(GH_RETRY_DELAYS) + 1} 次（重试 {len(GH_RETRY_DELAYS)} 次），"
+    reason = failure(result) if callable(failure) else failure
+    raise ValueError(f"{reason}已尝试 {len(GH_RETRY_DELAYS) + 1} 次（重试 {len(GH_RETRY_DELAYS)} 次），"
                      f"请检查网络和 gh 登录。\n{detail}".rstrip())
 
 
-def not_json(result):
+def api_http_status(result, value=None):
+    """Return the HTTP status code from a gh api JSON payload or stderr, when present."""
+    if isinstance(value, dict) and value.get("status") is not None:
+        try:
+            return int(value["status"])
+        except (TypeError, ValueError):
+            pass
+    match = re.search(r"\bHTTP (\d{3})\b", result.stderr or "")
+    return int(match[1]) if match else None
+
+
+def transient_api_result(result):
+    """Return True when a read-only gh api call hit non-JSON output or a transient 5xx error."""
     try:
-        json.loads(result.stdout)
+        value = json.loads(result.stdout)
     except json.JSONDecodeError:
         return True
-    return False
+    if result.returncode == 0:
+        return False
+    status = api_http_status(result, value)
+    if status is not None:
+        return 500 <= status < 600
+    return isinstance(value, dict) and value.get("message") in TRANSIENT_GH_MESSAGES
+
+
+def api_failure(result):
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return "GitHub API 未返回 JSON，"
+    status = api_http_status(result, value)
+    code = status if status is not None else result.returncode
+    message = value.get("message", "") if isinstance(value, dict) else ""
+    summary = f"{code} {message}".strip()
+    return f"GitHub API 请求失败：{summary}，"
 
 
 class GitHub:
     def api(self, endpoint, missing=False):
-        result = retry_gh(["gh", "api", f"repos/{REPOSITORY}/{endpoint}"], not_json, "GitHub API 未返回 JSON，")
+        result = retry_gh(["gh", "api", f"repos/{REPOSITORY}/{endpoint}"],
+                          transient_api_result, api_failure)
         value = json.loads(result.stdout)
         if result.returncode:
-            if missing and value.get("status") in (404, "404"):
+            status = api_http_status(result, value)
+            if missing and status == 404:
                 return None
-            raise ValueError(f"GitHub API 请求失败：{value.get('status', result.returncode)} {value.get('message', '')}")
+            code = status if status is not None else result.returncode
+            message = value.get("message", "") if isinstance(value, dict) else ""
+            raise ValueError(f"GitHub API 请求失败：{code} {message}".rstrip())
         return value
 
     def release(self, tag):
