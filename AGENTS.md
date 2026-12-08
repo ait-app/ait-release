@@ -21,6 +21,8 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 
 解析配置后，进入对应目录或用 `git -C <目录>` 执行仓库操作。改动前读取目标仓库及目标子目录的 `AGENTS.md`。本发布工具的配置、凭据和产物目录均相对本仓库根目录定位；`config.toml` 为本机配置，已被 Git 忽略。
 
+`workspaces.ait-server` 指向 Ait 的 ait-server「主仓库」工作区（主 checkout）。promote 要求该目录处于已同步的 `master` 分支（`HEAD == origin/master`），不满足会在写 COS 稳定清单之前停止；git 不允许两个 worktree 同时检出 `master`，因此不要改用未检出 `master` 的 Ait worktree。不要使用 `artifacts/workspaces/ait-server-*` 这类 artifacts 路径：它们会被清理，也不是 Ait 管理的发布工作区。发布与推广的执行、覆盖率实测和生产协议验收证据都在本次版本对应的 Ait 工作区（ait 项目「release <version>」）中完成，`workspaces.ait` 指向它。
+
 ## 代码修改约定
 
 ait、ait-server、ait-web 三个仓库的任何代码修改，都必须在 Ait 中为对应仓库新建的工作区里完成：用 `workspace_create`（`isolation=worktree`、`baseBranch=<该仓库默认分支>`、标题写明本次改动）创建工作区，再在该工作区内编辑、提交并开 PR。本仓库 ait-realease 例外：发布协调脚本、配置与文档可直接在本 checkout 修改。

@@ -1,6 +1,6 @@
 # CNB 登录与 API 权限
 
-CNB 操作的工作目录由根目录 `config.toml` 中的 `workspaces.ait-server` 声明，远端为 `https://cnb.cool/ait-app/ait-server`。首次使用复制 `config.toml.example` 为 `config.toml` 并编辑工作区。使用 `./scripts/cnb-api` 会自动切换到配置的目录并核对远端。
+CNB 操作的工作目录由根目录 `config.toml` 中的 `workspaces.ait-server` 声明，远端为 `https://cnb.cool/ait-app/ait-server`；该目录是 Ait 的 ait-server「主仓库」工作区（主 checkout），需保持在已同步的 `master` 分支（见 AGENTS.md 与 docs/stable-promotion.md 的「工作区」）。首次使用复制 `config.toml.example` 为 `config.toml` 并编辑工作区。使用 `./scripts/cnb-api` 会自动切换到配置的目录并核对远端。
 
 ## 检查实际访问
 
