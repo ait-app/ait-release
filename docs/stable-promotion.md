@@ -21,12 +21,20 @@ flowchart LR
 
 版本号仅为示例。旧 run --continue 已移除，普通 run 即使读取旧继续授权也只完成 GitHub 正式版/Latest 和 COS Beta。
 
-执行 promote 前，代理完成并记录以下准备：
+执行 promote 前，代理完成并记录以下准备（工作目录要求见下文「工作区」）：
 
 1. 用户明确授权 COS 稳定推广，版本不会使 COS 稳定入口回退。GitHub Latest 可以领先本次选定的 COS 稳定版本。
-2. 实测当前源码的定向 Rust/适用 TypeScript 覆盖率，将源码/树指纹、命令、范围、忽略项、限制和共享证据写入 Release Notes。此内容准备由执行者负责，promote 不代替测试测量。
-3. 验证本版生产协议要求。0.2.1 的中心需要完整声明六项 Hub feature，下载接口可用不能代替 Hub 验收。
-4. 官网 main 与服务端 master 已同步且工作区干净，origin 匹配配置。恢复自己记录的入口修改/发布分支时保留这些修改；其他用户改动会停止。
+2. 在本次推广的 Ait 工作区（ait 项目「release <version>」）中实测当前源码的定向 Rust/适用 TypeScript 覆盖率，将源码/树指纹、命令、范围、忽略项、限制和共享证据写入 Release Notes。此内容准备由执行者负责，promote 不代替测试测量。
+3. 在同一 Ait 工作区验证本版生产协议要求。0.2.1 的中心需要完整声明六项 Hub feature，下载接口可用不能代替 Hub 验收。
+4. 官网 main 与服务端 master 已同步且工作区干净，origin 匹配配置；服务端工作目录是 Ait 的 ait-server「主仓库」工作区（主 checkout），见下文「工作区」。恢复自己记录的入口修改/发布分支时保留这些修改；其他用户改动会停止。
+
+## 工作区
+
+- 推广在 Ait 的 ait 项目工作区「release <version>」中执行，`config.toml` 的 `workspaces.ait` 指向它的目录。示例：0.3.10 对应 Ait 工作区「release 0.3.10」（`wks_076252338843cd00`，`/Users/necokeine/.ait-server-desktop/worktrees/2vfcj658/worktree-8eb4ca7b`，分支 `chore/prepare-release-0.3.10`）。覆盖率实测与生产协议验收证据也在这个工作区生成，测量对象是本版发布源 commit（标签 `v<version>`）。
+- ait-server 的工作目录用 Ait 的 ait-server「主仓库」工作区（主 checkout，`/Users/necokeine/Documents/ait-server`），`config.toml` 的 `workspaces.ait-server` 指向它。不要使用 `artifacts/workspaces/ait-server-*` 这类 artifacts 路径：它们会被清理，也不是 Ait 管理的发布工作区。
+- **promote 的硬性要求**：该目录必须处于 `master` 分支且 `HEAD == origin/master`。`scripts/release_orchestrator.py` 的 `prepare_download_workspace` 先比对 `git branch --show-current` 与 `origin/master`，不满足会在写 COS 稳定清单之前停止（`请先将 ait-server 切换到已同步的 master 分支`）。git 不允许两个 worktree 同时检出 `master`，因此不要改用未检出 `master` 的 Ait worktree；主 checkout 落后时用 `git fetch origin` 加 `git merge --ff-only origin/master` 同步。
+- 自检：`git remote get-url origin` 必须是 `https://cnb.cool/ait-app/ait-server`、`web/src/views/LoginView.vue` 存在、工作区干净。promote 的服务端步骤会在该目录的 `web/` 下执行 `npm ci`、prettier 检查、typecheck、登录页测试与构建，并要求构建后存在唯一的 `web/dist/assets/LoginView-*.js`。
+- 官网工作目录沿用 `config.toml` 的 `workspaces.ait-web`（`main`，origin 为 `git@github.com:ait-app/ait-web.git`）。
 
 ## 自动执行
 
