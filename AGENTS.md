@@ -6,7 +6,7 @@
 
 GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft、Prerelease 或 github-finalized 记录均用同版本 `run` 恢复，自动完成正式 Release/Latest；不会进入 COS 稳定推广。
 
-仅在用户明确要求 **COS 稳定通道/下载入口上线** 时，读取 [COS 稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。它复核 CI 已镜像的同批 COS 对象（不下载、不上传安装包），负责 COS 稳定清单与手动下载入口、官网 PR/Pages 部署和服务端生产入口验证，不更改 GitHub Release/Latest。旧 `--continue` 已移除，历史继续授权不构成 COS 稳定推广授权。官网和服务端分别记录线上验证结果，仅验证成功后报告上线。
+仅在用户明确要求 **COS 稳定通道/下载入口上线** 时，读取 [COS 稳定版推广](docs/stable-promotion.md)，执行独立入口 `./scripts/release promote <version>`。它复核 CI 已镜像的同批 COS 对象（不下载、不上传安装包），负责 COS 稳定清单与手动下载入口、官网 PR/Pages 部署和服务端生产入口验证，不更改 GitHub Release/Latest。旧 `--continue` 已移除，历史继续授权不构成 COS 稳定推广授权。官网和服务端分别记录线上验证结果，仅验证成功后报告上线。promote 在任何稳定写入之前用 `scripts/promotion_evidence.py` 校验本版证据：已公开 Release Notes 含「覆盖率实测」与「生产协议验收」两节并写明所测源码 commit，且 `artifacts/releases/v<version>/coverage-evidence.md` 存在；缺一即停止，见 [证据与 preflight 校验](docs/stable-promotion.md#证据与-preflight-校验)。证据的实测做法（Rust 口径 A/B、TypeScript 定向、生产协议验收、只改 Release Notes 正文）见 [证据采集（实测）做法](docs/stable-promotion.md#证据采集实测做法)；交付前可按 [promote 后独立复核](docs/stable-promotion.md#promote-后独立复核可选审计) 再确认一次线上入口。
 
 ## 仓库与目录
 
@@ -21,7 +21,7 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 
 解析配置后，进入对应目录或用 `git -C <目录>` 执行仓库操作。改动前读取目标仓库及目标子目录的 `AGENTS.md`。本发布工具的配置、凭据和产物目录均相对本仓库根目录定位；`config.toml` 为本机配置，已被 Git 忽略。
 
-`workspaces.ait-server` 指向 Ait 的 ait-server「主仓库」工作区（主 checkout）。promote 要求该目录处于已同步的 `master` 分支（`HEAD == origin/master`），不满足会在写 COS 稳定清单之前停止；git 不允许两个 worktree 同时检出 `master`，因此不要改用未检出 `master` 的 Ait worktree。不要使用 `artifacts/workspaces/ait-server-*` 这类 artifacts 路径：它们会被清理，也不是 Ait 管理的发布工作区。发布与推广的执行、覆盖率实测和生产协议验收证据都在本次版本对应的 Ait 工作区（ait 项目「release <version>」）中完成，`workspaces.ait` 指向它。
+`workspaces.ait-server` 指向一个 Ait 管理的 ait-server 工作区，该目录必须处于已同步的 `master` 分支（`HEAD == origin/master`），否则 promote 会在写 COS 稳定清单之前停止。优先用 Ait 的 ait-server「主仓库」工作区（主 checkout）；主 checkout 被其他分支占用时，用 `workspace_create`（`isolation=worktree`、`mode=checkout-branch`、`branch=master`、`path=<ait-server 主 checkout>`）新建一个检出 `master` 的 Ait 工作区并把 `config.toml` 指向它，**不要切换或覆盖别人正在使用的 checkout**。git 不允许两个 worktree 同时检出 `master`，只有在 `master` 未被任何工作区检出时才能新建；不要改用未检出 `master` 的 Ait worktree。不要使用 `artifacts/workspaces/ait-server-*` 这类 artifacts 路径：它们会被清理，也不是 Ait 管理的发布工作区。发布与推广的执行、覆盖率实测和生产协议验收证据都在本次版本对应的 Ait 工作区（ait 项目「release <version>」）中完成，`workspaces.ait` 指向它。
 
 ## 代码修改约定
 
@@ -42,7 +42,7 @@ ait、ait-server、ait-web 三个仓库的任何代码修改，都必须在 Ait 
    - ait-server：`docs/release.md`、`.cnb.yml`；部署另读 `docs/deployment.md`。CNB 标签流水线负责创建 Release 和附件，按文档要求执行。
    - ait-web：`README.md` 与 `package.json` 中的检查、构建、验证命令。
 4. ait 工作流在 Draft 阶段完成 COS 上传与 beta 清单；编排先以 GitHub digest 验证产物和来源，再公开 GitHub 正式 Release 并更新 Latest，最后复核 COS 文件与 beta 清单。稳定推广时复核同批 COS 对象后更新稳定清单、两个下载入口并完成线上验证；有源码改动时分别提交并合入默认分支。
-5. 常规 release 交付版本、源码、GitHub 正式版/Latest、COS Beta 地址和摘要，标明 COS 稳定清单及下载入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
+5. 常规 release 交付版本、源码、GitHub 正式版/Latest、COS Beta 地址和摘要，标明 COS 稳定清单及下载入口保持原值；稳定推广交付时列出各组件版本、源 commit、Release/流水线地址、COS 稳定清单 URL 与 sha256 及大小、DMG 与两个独立 daemon 归档的 COS URL 与 SHA-256，以及两个下载入口的验证结果与限制/未验证项，并把结果追加到工作区记事本。ait-server 入口必须列出源码提交或 PR 合入状态、包含更新的镜像发布状态、生产部署与线上验证状态；官网部署单独报告。仅在对应线上验证成功后标记该入口已上线。
 
 自动化发布（定时任务）由 M4 驱动。对外部 API/网络瞬时失败（GitHub 429/5xx、超时、非 JSON）、provider 瞬时 RPC 错误、`cos-upload.yml` 跨海上传超时和明显的单次偶发 CI 抖动，先按编排脚本与定时任务约定的有界重试/常规恢复处理（例如重跑同版本 `run`、重跑失败的 `cos-upload.yml` 或失败 CI 作业）；仅在出现**确定性错误**（版本/状态冲突、digest/签名/校验失败、4xx 鉴权或策略错误）、**仓库本身的代码/构建/测试/编排缺陷**，或瞬时故障耗尽重试上限仍未恢复时，才交给顾问模型 agy（antigravity）的 Gemini 4 Neon（`gemini-4-neon`，极高推理）处理并继续同一版本，不换版本、不为同一标签重建 `release.yml`；仍无法解决时记录状态与阻塞点后停止。
 

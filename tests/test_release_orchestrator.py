@@ -15,11 +15,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_orchestrator as release
 import server_download
 import website_release as website
+import promotion_evidence
 import release_delivery
 
 SHA = "a" * 40
 MIRROR = "https://ait-release-1251719274.cos.ap-shanghai.myqcloud.com"
 OLD_URL = f"{MIRROR}/Ait-0.1.3-macos-arm64.dmg"
+EVIDENCE_NOTES = (f"## 覆盖率实测（本版源码）\n\n源码 commit {SHA}。\n\n"
+                  "## 生产协议验收\n\n中心声明六项 Hub feature。\n")
 
 
 def daemon_doc(version, label):
@@ -64,7 +67,7 @@ class FakeGitHub:
             for name, body in self.payloads.items() if name.endswith((".zip", ".dmg"))]}
         self.payloads["latest-mac.yml"] = json.dumps(updater).encode()
         self.payloads["SHA256SUMS"] = "".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n" for name, body in self.payloads.items()).encode()
-        self.value = {"tag_name": plan["tag"], "draft": True, "prerelease": False,
+        self.value = {"tag_name": plan["tag"], "draft": True, "prerelease": False, "body": EVIDENCE_NOTES,
                       "html_url": f"https://github.com/ait-app/ait/releases/tag/{plan['tag']}",
                       "assets": [{"id": index, "name": name, "size": len(body), "digest": "sha256:" + hashlib.sha256(body).hexdigest()}
                                  for index, (name, body) in enumerate(self.payloads.items(), 1)]}
@@ -195,6 +198,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.beta_status = "published-and-verified"
         self.fail_manifest = False
         self.published_with = None
+        self.evidence = True
 
     def git(self, directory, *arguments):
         if arguments == ("remote", "get-url", "origin"):
@@ -300,6 +304,10 @@ class ReleaseFlowTests(unittest.TestCase):
              patch.object(release_delivery, "publish_website", side_effect=self.deliver_website), \
              patch.object(release_delivery, "verify_server", side_effect=self.deliver_server), \
              contextlib.redirect_stdout(io.StringIO()):
+            if promote and self.evidence:
+                path = self.root / "artifacts/releases/v0.2.0" / promotion_evidence.EVIDENCE_FILE
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# v0.2.0 覆盖率实测与生产协议验收证据\n\n" + f"源码 commit {SHA}\n" + "证据 " * 400)
             if promote:
                 return release.promote(self.args, self.github)
             return release.execute(self.args, self.github)
@@ -750,6 +758,30 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
         self.assertEqual(self.events.count("push-tag"), 1)
         self.assertEqual(self.installer_downloads(), [])
+
+    def test_promotion_requires_measured_evidence_in_the_release_notes(self):
+        self.execute()
+        self.github.value["body"] = "## What's Changed\n"
+        self.events.clear()
+        with self.assertRaisesRegex(ValueError, "覆盖率实测"):
+            self.execute(promote=True)
+        self.assertNotIn("manifest:latest", self.events)
+        self.assertNotIn("npm ci", self.events)
+
+    def test_promotion_requires_the_local_evidence_file(self):
+        self.execute()
+        self.evidence = False
+        self.events.clear()
+        with self.assertRaisesRegex(ValueError, "coverage-evidence.md"):
+            self.execute(promote=True)
+        self.assertNotIn("manifest:latest", self.events)
+
+    def test_promotion_records_the_verified_evidence(self):
+        self.execute()
+        evidence = self.execute(promote=True)["promotion"]["evidence"]
+        self.assertEqual(evidence["source_commit"], SHA)
+        self.assertEqual(evidence["release_notes_sections"], list(promotion_evidence.SECTIONS))
+        self.assertTrue(Path(evidence["evidence_file"]).is_file())
 
     def test_rechecking_completed_promotion_clears_completion_before_source_verification(self):
         self.execute()

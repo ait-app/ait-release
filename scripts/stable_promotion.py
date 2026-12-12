@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import promotion_evidence
 import release_delivery
 import release_orchestrator as release
 import server_download
@@ -16,11 +17,14 @@ def execute(args, github=None):
     # means CI (or the legacy run) already checked those values against the real files.
     if state.get("beta_delivery", {}).get("status") not in ("published-and-verified", "superseded"):
         raise ValueError("COS 稳定推广要求 release run 已核验本版 COS beta；请先完成 release run。")
+    promotion = state.setdefault("promotion", {})
+    # Measured coverage and production protocol acceptance gate every stable write; nothing is
+    # published, prepared or switched before this check passes.
+    promotion["evidence"] = promotion_evidence.verify(directory, plan, ready, state["source_commit"])
     web, server = (Path(plan[key]) for key in ("website_directory", "server_directory"))
     for name, path in (("ait-web", web), ("ait-server", server)):
         if release.git(path, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != release.REPOS[name]:
             raise ValueError(f"{name} 的工作目录或 origin 与约定不符。")
-    promotion = state.setdefault("promotion", {})
     # Reuse our recorded website commit on resume; do not reinterpret it as user edits.
     if not promotion.get("website_publication"):
         release.prepare_website(web, state, plan)
