@@ -212,8 +212,8 @@ def check_public(url, body):
 CHANNEL_FIELDS = ("version", "path", "sha512", "releaseDate", "files")
 
 
-def verify_beta(directory, version, verified):
-    """Read-only check that the public pointer's beta channel names this release's updater files."""
+def read_public():
+    """Read the public COS pointer without credentials or a project checkout."""
     url = f"{cos.public_base()}/{KEY}"
     try:
         with cos.urlopen_public(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30, opener=urlopen) as response:
@@ -228,6 +228,35 @@ def verify_beta(directory, version, verified):
         manifest = json.loads(body)
     except ValueError:
         raise ValueError("公开 COS 清单不是有效 JSON。") from None
+    return url, body, manifest
+
+
+def check_stable(version):
+    target = stable(version)
+    url, _, manifest = read_public()
+    channels = manifest.get("channels") if isinstance(manifest, dict) else None
+    latest = channels.get("latest") if isinstance(channels, dict) else None
+    if not isinstance(latest, dict) or not latest.get("version") or manifest.get("version") != latest["version"]:
+        raise ValueError("COS 稳定清单的 version 与 channels.latest.version 缺失或不一致，停止推广。")
+    current = latest["version"]
+    return {"version": version, "stable_version": current, "url": url,
+            "status": "skipped" if stable(current) >= target else "promotion-needed"}
+
+
+def verify_stable(directory, version, verified):
+    """Recover the exact public pointer for interrupted delivery without writing COS again."""
+    url, body, current = read_public()
+    expected = build(directory, version, verified, current, hash_files=False)
+    if current != json.loads(expected):
+        raise ValueError("当前 COS 稳定清单与本版更新或下载入口不一致，停止恢复。")
+    (directory / KEY).write_bytes(body)
+    return {"status": "published-and-verified", "url": url, "sha256": hashlib.sha256(body).hexdigest(),
+            "size": len(body), "version": version, "channel": "latest", "stable_version": version}
+
+
+def verify_beta(directory, version, verified):
+    """Read-only check that the public pointer's beta channel names this release's updater files."""
+    url, body, manifest = read_public()
     beta = manifest.get("channels", {}).get("beta") if isinstance(manifest, dict) and isinstance(manifest.get("channels"), dict) else None
     held = beta.get("version") if isinstance(beta, dict) else None
     if held is None or beta_version(held) < beta_version(version):

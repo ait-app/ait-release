@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run CNB CLI in ait-server, optionally using a locally configured API token."""
 
+import argparse
 import getpass
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from workspace_config import load_workspaces
+import workspaces
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,21 +55,24 @@ def cli_environment():
 
 def main(arguments=None):
     arguments = sys.argv[1:] if arguments is None else arguments
-    if not arguments or arguments == ["--help"]:
-        print("用法：./scripts/cnb-api configure | check | <cnb 命令及参数>")
+    if not arguments or arguments in (["--help"], ["-h"]):
+        print("用法：./scripts/cnb-api configure")
+        print("      ./scripts/cnb-api --ait-server-directory <工作区绝对路径> check | <cnb 命令及参数>")
         print("configure：隐藏输入令牌并保存；check：实际读取 ait-server Release 验证权限。")
         return
     if arguments == ["configure"]:
         if not sys.stdin.isatty():
             raise ValueError("configure 需要交互终端，请由用户在本机终端运行。")
         save_token(getpass.getpass("CNB_TOKEN: ").strip())
-        print("已保存 .env.cnb（权限 600，已被 Git 忽略）。运行 ./scripts/cnb-api check 验证 Release 访问。")
+        print('已保存 .env.cnb（权限 600，已被 Git 忽略）。运行 ./scripts/cnb-api --ait-server-directory "$AIT_SERVER_DIR" check 验证 Release 访问。')
         return
-    server = load_workspaces(ROOT)["ait-server"]
-    remote = subprocess.run(["git", "-C", str(server), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, check=True).stdout.strip().removesuffix(".git").rstrip("/")
-    if remote != "https://cnb.cool/ait-app/ait-server":
-        raise ValueError(f"{server} 的 origin 与约定不符，请核对 config.toml 中的 workspaces.ait-server。")
+    parser = argparse.ArgumentParser(prog="cnb-api", add_help=False, allow_abbrev=False)
+    parser.add_argument("--ait-server-directory", required=True)
+    options, arguments = parser.parse_known_args(arguments)
+    if not arguments:
+        parser.error("请指定 check 或 cnb 命令。")
+    server = workspaces.directory("ait-server", options.ait_server_directory)
+    workspaces.verify_checkout("ait-server", server)
     executable = shutil.which("cnb")
     if executable is None:
         raise ValueError("未找到 cnb CLI，请先安装 @cnbcool/cnb-cli。")

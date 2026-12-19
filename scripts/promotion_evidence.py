@@ -1,10 +1,4 @@
-"""Evidence preflight for COS stable promotion.
-
-Promotion never measures anything itself: the executor measures this version's source coverage and
-verifies its production protocol requirements first, records both in the published Release Notes and
-in this version's artifacts directory. This module only checks that the record exists and that it
-names the measured source commit, so a stable channel is never switched without it.
-"""
+"""Identify missing measurements separately from the strict stable promotion gate."""
 
 from pathlib import Path
 
@@ -15,26 +9,34 @@ MINIMUM_BYTES = 2048
 SOURCE_PREFIX = 12
 
 
-def verify(directory, plan, published_release, source_commit):
-    """Stop before any stable write unless this version's measurements are recorded.
-
-    published_release is the public GitHub release of plan['tag'], directory this version's
-    artifacts folder. Returns what was verified so the promotion state keeps the trail.
-    """
+def inspect(directory, published_release, source_commit):
+    """A missing report requires measurement even if the public notes look complete."""
     body = published_release.get("body") or ""
     prefix = source_commit[:SOURCE_PREFIX]
     missing = [section for section in SECTIONS if section not in body]
+    problems = []
     if missing:
-        raise ValueError(
-            "COS 稳定推广要求本版 Release Notes 记录实测证据，缺少章节：" + "、".join(missing)
-            + f"；请补齐 {plan['tag']} 的 Release Notes（只改正文，不动 draft/prerelease/Latest 与附件）后重跑 promote。")
-    if prefix not in body:
-        raise ValueError(f"Release Notes 的实测证据未写明所测源码 commit（需包含 {prefix} 或完整 SHA）。")
+        problems.append("Release Notes 缺少章节：" + "、".join(missing))
+    elif prefix not in body:
+        problems.append(f"Release Notes 未写明所测源码 commit（需包含 {prefix} 或完整 SHA）")
+    needs_notes = bool(problems)
     path = Path(directory) / EVIDENCE_FILE
-    if not path.is_file() or path.stat().st_size < MINIMUM_BYTES:
-        raise ValueError(f"缺少本地实测证据 {path}（至少 {MINIMUM_BYTES} 字节）；"
-                         "请按 docs/stable-promotion.md 完成覆盖率实测与生产协议验收后重跑 promote。")
-    if prefix not in path.read_text(encoding="utf-8", errors="replace"):
-        raise ValueError(f"{path} 未写明所测源码 commit（需包含 {prefix} 或完整 SHA）。")
-    return {"release_notes_sections": list(SECTIONS), "evidence_file": str(path),
-            "evidence_bytes": path.stat().st_size, "source_commit": source_commit}
+    size = path.stat().st_size if path.is_file() else 0
+    if size < MINIMUM_BYTES:
+        problems.append(f"缺少本地实测证据 {path}（至少 {MINIMUM_BYTES} 字节）")
+    elif prefix not in path.read_text(encoding="utf-8", errors="replace"):
+        raise ValueError(f"{path} 与所测源码 commit 不符（需包含 {prefix} 或完整 SHA），请核对来源。")
+    result = {"evidence_file": str(path), "evidence_bytes": size, "source_commit": source_commit}
+    if problems:
+        return {**result, "status": "evidence-needed", "problems": problems,
+                "needs_measurement": size < MINIMUM_BYTES, "needs_notes": needs_notes}
+    return {**result, "status": "evidence-verified", "release_notes_sections": list(SECTIONS)}
+
+
+def verify(directory, plan, published_release, source_commit):
+    """Require both deliverables before any stable write, including after a repair."""
+    result = inspect(directory, published_release, source_commit)
+    if result.pop("status") != "evidence-verified":
+        raise ValueError("。".join(result["problems"]) + "。请按 docs/stable-promotion.md 自动补齐证据，"
+                         f"再运行 ./scripts/release check-evidence {plan['tag']}。")
+    return result

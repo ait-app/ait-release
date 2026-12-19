@@ -99,7 +99,7 @@ class DeliveryTests(unittest.TestCase):
         site.write_text("new download config")
         state = {"website": {"base_commit": "a" * 40, "files": {
             website.SITE: {"after": website.digest(site.read_text())}}}, "promotion": {}}
-        repo = {"branch": "main", "head": "a" * 40, "dirty": " M " + website.SITE,
+        repo = {"branch": "ait-web-promotion", "head": "a" * 40, "dirty": " M " + website.SITE,
                 "pr": False, "merged": False, "deploy": False}
         calls = []
         def command(argv, **kwargs):
@@ -110,10 +110,8 @@ class DeliveryTests(unittest.TestCase):
                 if cmd[:2] == ["status", "--porcelain"]: value = repo["dirty"]
                 elif cmd == ["branch", "--show-current"]: value = repo["branch"]
                 elif cmd == ["rev-parse", "HEAD"]: value = repo["head"]
-                elif cmd[:2] == ["switch", "-c"]: repo["branch"] = cmd[2]
-                elif cmd == ["switch", "main"]: repo["branch"] = "main"
+                elif cmd[0] in ("switch", "merge", "checkout"): self.fail("unexpected change of checkout")
                 elif cmd[0] == "commit": repo.update(head="b" * 40, dirty="")
-                elif cmd[0] == "merge": repo["head"] = "c" * 40
             elif argv[:3] == ["gh", "pr", "create"]:
                 repo["pr"] = True
                 self.assertTrue(Path(argv[argv.index("--body-file") + 1]).is_file())
@@ -143,6 +141,38 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(result["verified"])
         self.assertEqual(sum(cmd[:3] == ["gh", "pr", "create"] for cmd in calls), 1)
         self.assertEqual(sum(cmd[:2] == ["git", "commit"] for cmd in calls), 1)
+        self.assertIn(["git", "push", "-u", "origin", "ait-web-promotion"], calls)
+        self.assertIn(["git", "merge-base", "--is-ancestor", "c" * 40, "origin/main"], calls)
+        self.assertEqual(state["promotion"]["website_publication"]["commit"], "b" * 40)
+
+    def test_detached_website_creates_a_pr_branch_only_for_changes(self):
+        for dirty in ("", " M " + website.SITE):
+            state = {"website": {"base_commit": "a" * 40, "files": {
+                website.SITE: {"after": website.digest("ready")}}}, "promotion": {}}
+            site = self.root / website.SITE
+            site.parent.mkdir(parents=True, exist_ok=True)
+            site.write_text("ready")
+            repo = {"head": "a" * 40, "dirty": dirty}
+            calls = []
+
+            def command(argv, **kwargs):
+                calls.append(argv)
+                if argv[0] == "gh" or argv[1] == "push":
+                    raise ValueError("ready to publish")
+                value = ""
+                if argv[1] == "status":
+                    value = repo["dirty"]
+                if argv[1] == "rev-parse":
+                    value = repo["head"]
+                if argv[1] == "commit":
+                    repo.update(head="b" * 40, dirty="")
+                return SimpleNamespace(stdout=value)
+
+            with self.subTest(dirty=dirty), patch.object(delivery, "command", side_effect=command), \
+                 self.assertRaisesRegex(ValueError, "ready to publish"):
+                delivery.publish_website(self.root, self.root, state, self.plan, self.args, lambda: None)
+            self.assertEqual(["git", "switch", "-c", "release/stable-0.2.0"] in calls, bool(dirty))
+            self.assertEqual(state["promotion"]["website_publication"]["needs_pr"], bool(dirty))
 
     def test_website_refuses_user_changes_before_git_or_gh_writes(self):
         site = self.root / website.SITE

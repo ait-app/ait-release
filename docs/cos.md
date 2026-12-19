@@ -82,6 +82,6 @@ gh release download v0.2.0 --repo ait-app/ait \
 - 新对象设置 `public-read`，仅向匿名用户开放读取；已有相同对象复用其现有权限并检查公开下载。上传后匿名检查出现 403，表示对象可能已上传，但当前链接无法作为公开下载使用。由桶维护者检查针对下载对象的读取策略，确认公开地址可用后再更新官网。
 - `403`：核对密钥所属账号与策略绑定、地域、对象路径；`SignatureDoesNotMatch`：核对整组密钥和本机时间；临时凭据过期：刷新整组三项再重试。日志只输出状态码、错误码和请求 ID。
 
-此配置只涉及 COS。GitHub 使用 `gh auth status` 检查现有登录；CNB 在 `config.toml` 配置的 ait-server 工作区使用 `cnb status`，复用用户在该目录准备的登录配置，需要时在该目录的本机终端执行 `cnb login`。
+此配置只涉及 COS。GitHub 使用 `gh auth status` 检查现有登录；CNB 在 [Ait 创建的 ait-server 工作区](cnb.md)使用 `cnb status`，复用用户在该目录准备的登录配置，需要时在该目录的本机终端执行 `cnb login`。
 
 官方接口说明：[Python 上传对象](https://cloud.tencent.com/document/product/436/65820)、[查询对象元数据](https://cloud.tencent.com/document/product/436/65828)、[分块完成与防覆盖头](https://cloud.tencent.com/document/product/436/7742)。

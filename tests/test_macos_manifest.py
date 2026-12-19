@@ -191,6 +191,34 @@ class RemoteManifestTests(ManifestFixture):
         return {"version": "0.1.7", "macos": {"cos_url": "cos", "github_url": "github"},
                 "channels": {"latest": {"version": "0.1.7"}, "beta": beta}}
 
+    def test_stable_decision_compares_numeric_components_and_ignores_beta(self):
+        for target, expected in (("0.3.9", "skipped"), ("0.3.10", "skipped"),
+                                 ("0.3.11", "promotion-needed"), ("0.4.0", "promotion-needed")):
+            pointer = {"version": "0.3.10", "channels": {"latest": {"version": "0.3.10"},
+                                                       "beta": {"version": "1.0.0"}}}
+            with self.subTest(target=target), self.public(pointer):
+                result = manifest.check_stable(target)
+            self.assertEqual(result["status"], expected)
+            self.assertEqual(result["stable_version"], "0.3.10")
+
+    def test_unknown_or_inconsistent_stable_versions_never_count_as_success(self):
+        for pointer in (None, {}, {"version": "0.1.8"}, {"channels": []},
+                        {"version": "0.1.8", "channels": {"latest": {"version": "0.1.9"}}},
+                        {"version": "bad", "channels": {"latest": {"version": "bad"}}}):
+            with self.subTest(pointer=pointer), self.public(pointer), self.assertRaises(ValueError):
+                manifest.check_stable("0.1.8")
+
+    def test_recover_delivery_only_from_matching_public_manifest(self):
+        pointer = json.loads(manifest.build(self.directory, "0.1.8", self.remote, hash_files=False))
+        with self.public(pointer):
+            result = manifest.verify_stable(self.directory, "0.1.8", self.remote)
+        body = (self.directory / manifest.KEY).read_bytes()
+        self.assertEqual(result["sha256"], hashlib.sha256(body).hexdigest())
+        pointer["macos"]["cos_url"] = "https://example.invalid/old"
+        with self.public(pointer), self.assertRaisesRegex(ValueError, "不一致"):
+            manifest.verify_stable(self.directory, "0.1.8", self.remote)
+        self.assertEqual((self.directory / manifest.KEY).read_bytes(), body)
+
     def test_beta_channel_matching_the_updater_is_verified_without_installers(self):
         expected = manifest.channel_info(self.directory, "0.1.8", self.remote, hash_files=False)
         with self.public(self.beta_manifest({**expected, "carried": "over"})):

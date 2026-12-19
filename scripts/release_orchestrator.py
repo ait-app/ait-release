@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,13 @@ import time
 from types import SimpleNamespace
 
 import cos_upload
+import coverage_measurement
 import ios_release
 import macos_manifest
+import promotion_evidence
 import server_download
 import website_release as website
-from workspace_config import load_workspaces
+import workspaces
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "ait-app/ait"
@@ -51,8 +54,6 @@ TRANSIENT_GH_MESSAGES = frozenset({
     "Service Unavailable",
     "Gateway Timeout",
 })
-REPOS = {"ait": "git@github.com:ait-app/ait", "ait-web": "git@github.com:ait-app/ait-web",
-         "ait-server": "https://cnb.cool/ait-app/ait-server"}
 
 
 def command(arguments, cwd=None, check=True, capture=True):
@@ -80,23 +81,34 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
-def resolve_workspaces(ait_directory=None):
-    """config.toml 的工作区；--ait-directory 可把 ait 指向本次发布的隔离工作区。"""
-    workspaces = load_workspaces(ROOT)
-    if ait_directory:
-        path = Path(ait_directory).expanduser()
-        if not path.is_dir():
-            raise ValueError(f"--ait-directory 指向的目录不存在：{path}")
-        workspaces["ait"] = path.resolve()
-    return workspaces
+def release_command(action, version, ait, web=None, server=None):
+    """Render a shell command, leaving unprovisioned workspaces for the caller to supply."""
+    def argument(path, variable):
+        if path and Path(path).is_absolute():
+            return shlex.quote(str(path))
+        return '"${' + variable + ':?}"'
+
+    result = f"./scripts/release {action} {shlex.quote(version)} --ait-directory " + argument(ait, "AIT_DIR")
+    if action == "promote":
+        result += " --ait-web-directory " + argument(web, "AIT_WEB_DIR")
+        result += " --ait-server-directory " + argument(server, "AIT_SERVER_DIR")
+    return result
 
 
-def release_plan(version, workflow="release", ait_directory=None):
+def release_plan(version, workflow="release", ait_directory=None, *, ait_web_directory=None, ait_server_directory=None):
     if workflow == "beta":  # Compatibility with the previous COS-beta plan name.
         workflow = "release"
     version = version.removeprefix("v")
     website.stable_version(version)
-    workspaces = resolve_workspaces(ait_directory)
+    ait = workspaces.directory("ait", ait_directory)
+    web = server = None
+    if workflow == "stable":
+        web = workspaces.directory("ait-web", ait_web_directory)
+        server = workspaces.directory("ait-server", ait_server_directory)
+        if len({ait, web, server}) != 3:
+            raise ValueError("ait、ait-web 和 ait-server 必须使用各自独立的工作区。")
+    elif ait_web_directory is not None or ait_server_directory is not None:
+        raise ValueError("只有 --workflow stable 的计划需要 ait-web 与 ait-server 工作区。")
     target = cos_upload.target()
     asset = f"Ait-{version}-macos-arm64.dmg"
     if target["key_prefix"]:
@@ -108,9 +120,7 @@ def release_plan(version, workflow="release", ait_directory=None):
         "daemon_assets": daemons, "daemon_cos_urls": {name: base + name for name in daemons},
         "macos_assets": macos_manifest.assets(version),
         "manifest_url": f"{cos_upload.public_base(target)}/latest-macos.json",
-        "config_file": str(ROOT / "config.toml"),
-        "ait_directory": str(workspaces["ait"]), "website_directory": str(workspaces["ait-web"]),
-        "server_directory": str(workspaces["ait-server"]),
+        "ait_directory": str(ait),
         "cos_url": base + asset,
         "workflow": workflow,
         "steps": {
@@ -120,20 +130,26 @@ def release_plan(version, workflow="release", ait_directory=None):
             "stable": ["verify-existing-release", "verify-cos", "publish-stable-manifest",
                        "update-and-verify-downloads", "merge-and-deploy-website", "verify-production-entries"],
         }[workflow],
-        "promote_command": f"./scripts/release promote {version}",
-        "website_files": list(website.files(workspaces["ait-web"]) if workflow == "stable" and workspaces["ait-web"].is_dir() else website.FILES),
-        "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
-        "website_delivery": "PR, CI, merge, Pages deployment and public download verification",
-        "server_download_files": list(server_download.FILES),
-        "server_download_checks": [" ".join(arguments) for arguments in server_download.CHECKS],
-        "server_download_check_directory": str(workspaces["ait-server"] / "web"),
-        "server_download_delivery": "local checks and production entry verification; separate server deployment when needed",
+        "promote_command": release_command("promote", version, ait, web, server),
     }
-    if workflow != "stable":
-        for key in list(plan):
-            if key.startswith(("website_", "server_download_")):
-                del plan[key]
+    if workflow == "stable":
+        plan.update({
+            "website_directory": str(web), "server_directory": str(server),
+            "website_files": list(website.files(web)),
+            "website_checks": ["npm ci", "npm run check", "npm run build", "npm run verify"],
+            "website_delivery": "PR, CI, merge, Pages deployment and public download verification",
+            "server_download_files": list(server_download.FILES),
+            "server_download_checks": [" ".join(arguments) for arguments in server_download.CHECKS],
+            "server_download_check_directory": str(server / "web"),
+            "server_download_delivery": "local checks and production entry verification; separate server deployment when needed",
+        })
     return plan
+
+
+def plan_from_args(args, workflow):
+    return release_plan(args.version, workflow, args.ait_directory,
+                        ait_web_directory=getattr(args, "ait_web_directory", None),
+                        ait_server_directory=getattr(args, "ait_server_directory", None))
 
 
 def mirrored_assets(plan):
@@ -460,8 +476,15 @@ def prepare_download_workspace(directory, state, plan, key, updater):
     previous = state.get(key)
     changed = git(directory, "status", "--porcelain", "--untracked-files=normal")
     head = git(directory, "rev-parse", "HEAD")
+    # Ait gives each worktree its own branch. Only the fetched commit matters.
+    git(directory, "fetch", "origin", f"refs/heads/{updater.BRANCH}")
+    tip = git(directory, "rev-parse", "FETCH_HEAD")
+    if head != tip:
+        raise ValueError(f"{updater.WORKSPACE} 工作区 HEAD 与 origin/{updater.BRANCH} 不一致，"
+                         f"请在本次隔离工作区检出提交 {tip} 后重试。")
     if changed:
-        if previous is None or head != previous["base_commit"]:
+        if (previous is None or head != previous["base_commit"]
+                or previous.get("directory", str(directory)) != str(directory)):
             raise ValueError(f"{updater.WORKSPACE} 存在已有改动，请先处理后再开始编排。")
         updater.validate_current(directory, previous["files"])
         status = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=normal"],
@@ -470,13 +493,10 @@ def prepare_download_workspace(directory, state, plan, key, updater):
         allowed = updater.files(directory) if hasattr(updater, "files") else updater.FILES
         if any(entry[:2] != " M" or entry[3:] not in allowed for entry in entries):
             raise ValueError(f"{updater.WORKSPACE} 含已暂存或编排之外的改动，已停止后续写入。")
+        previous["directory"] = str(directory)
         return
-    if git(directory, "branch", "--show-current") != updater.BRANCH:
-        raise ValueError(f"请先将 {updater.WORKSPACE} 切换到已同步的 {updater.BRANCH} 分支。")
-    git(directory, "fetch", "origin", updater.BRANCH)
-    if head != git(directory, "rev-parse", f"origin/{updater.BRANCH}"):
-        raise ValueError(f"请先同步 {updater.WORKSPACE} 的 {updater.BRANCH} 分支，再恢复编排。")
-    state[key] = {"base_commit": head, "files": updater.prepare(directory, plan["version"], plan["cos_url"])}
+    state[key] = {"directory": str(directory), "base_commit": head,
+                  "files": updater.prepare(directory, plan["version"], plan["cos_url"])}
 
 
 def prepare_website(directory, state, plan):
@@ -495,15 +515,19 @@ def summary(state):
     value["awaiting_confirmation"] = False
     if state.get("awaiting_confirmation"):
         value["legacy_state_note"] = "旧记录停在 Draft；run 自动完成 GitHub 正式版/Latest 和 COS beta。"
-    value["resume_command"] = f"./scripts/release run {state['version']}"
-    value["promote_command"] = f"./scripts/release promote {state['version']}"
+    ait = (state.get("source_workspace") or {}).get("path")
+    value["resume_command"] = release_command("run", state["version"], ait)
+    value["promote_command"] = release_command("promote", state["version"], ait,
+                                               state.get("website", {}).get("directory"),
+                                               state.get("server_download", {}).get("directory"))
     if state.get("rebuild"):
         options = f" --source-commit {state['source_commit']} --resume-rebuild"
         value["resume_command"] += options
         value["promote_command"] += options
     for key in ("website", "server_download"):
         step = state.get(key, {})
-        value[key] = {"base_commit": step.get("base_commit"), "files": list(step.get("files", {})),
+        value[key] = {"directory": step.get("directory"), "base_commit": step.get("base_commit"),
+                      "files": list(step.get("files", {})),
                       "validated": step.get("validated", False),
                       "workflow": "stable",
                       "delivery": "validated local changes" if step.get("validated") else "stable promotion only"}
@@ -539,7 +563,12 @@ def migrate_legacy_cos_urls(state, plan):
 
 
 def prepare_artifacts(args, github=None, *, promotion=False):
-    plan = release_plan(args.version, "stable" if promotion else "release", getattr(args, "ait_directory", None))
+    plan = plan_from_args(args, "stable" if promotion else "release")
+    ait = Path(plan["ait_directory"])
+    workspaces.verify_checkout("ait", ait)
+    if promotion:
+        workspaces.verify_checkout("ait-web", Path(plan["website_directory"]))
+        workspaces.verify_checkout("ait-server", Path(plan["server_directory"]))
     directory = ROOT / "artifacts/releases" / plan["tag"]
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / "state.json"
@@ -554,14 +583,10 @@ def prepare_artifacts(args, github=None, *, promotion=False):
     if promotion:
         state.setdefault("promotion", {})["status"] = "running"
     save_state(directory, state)
-    ait = Path(plan["ait_directory"])
-    for name, repo in (("ait", ait),):
-        if git(repo, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != REPOS[name]:
-            raise ValueError(f"{name} 的工作目录或 origin 与约定不符。")
     if git(ait, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("ait 存在未提交改动，请先准备并合入本次发布源码。")
     command(["gh", "auth", "status"])
-    if promotion:  # Only promotion writes to COS (the stable manifest); run reads public objects.
+    if promotion and not getattr(args, "resume_delivery", False):
         cos_upload.remote_operation(SimpleNamespace(command="check", env_file=ROOT / ".env.cos"))
     github = github or GitHub()
     if not promotion:
@@ -584,10 +609,11 @@ def prepare_artifacts(args, github=None, *, promotion=False):
         raise ValueError("远端标签指向其他 commit，保留已有标签并停止。")
     git(ait, "merge-base", "--is-ancestor", source, "origin/main")
     verify_source(ait, source, plan["tag"], directory / "version-check")
-    # Keep a previously declared id when a resume does not repeat the flag.
+    # A replacement worktree must not inherit the original workspace's id.
     previous = state.get("source_workspace") or {}
+    previous_id = previous.get("id") if previous.get("path") == str(ait) else None
     state["source_workspace"] = source_workspace_record(
-        ait, getattr(args, "source_workspace_id", None) or previous.get("id"))
+        ait, getattr(args, "source_workspace_id", None) or previous_id)
     state["source_commit"] = source
     write_json(state_path, state)
 
@@ -804,24 +830,85 @@ def execute(args, github=None):
     return summary(state)
 
 
+def evidence_inputs(version, github):
+    website.stable_version(version)
+    tag = f"v{version}"
+    directory = ROOT / "artifacts/releases" / tag
+    state = json.loads((directory / "state.json").read_text())
+    source = state.get("source_commit")
+    if (state.get("tag") != tag or state.get("version") != version
+            or not re.fullmatch(r"[0-9a-f]{40}", source or "")
+            or state.get("beta_delivery", {}).get("status") not in ("published-and-verified", "superseded")):
+        raise ValueError("请先完成本版常规发布并核对 source_commit 与 COS Beta 记录。")
+    published = (github or GitHub()).release(tag)
+    if (not published or published.get("tag_name") != tag or published.get("draft")
+            or published.get("prerelease") or not published.get("published_at")):
+        raise ValueError("验收证据要求已公开的本版 GitHub 正式 Release。")
+    return directory, state, published, source
+
+
+def check_evidence(version, github=None):
+    """Use the same evidence gate at release handoff and before stable promotion."""
+    directory, state, published, source = evidence_inputs(version, github)
+    evidence = promotion_evidence.verify(directory, state, published, source)
+    return {"status": "evidence-verified", "version": version, **evidence}
+
+
+def prepare_evidence(version, ait_directory, github=None):
+    """Only run coverage for missing local evidence. The agent finishes the report and notes."""
+    directory, state, published, source = evidence_inputs(version, github)
+    result = {"version": version, **promotion_evidence.inspect(directory, published, source)}
+    if result["status"] == "evidence-verified":
+        return result
+    validate_build_info(json.loads((directory / "BUILD-INFO.json").read_text()), state, source)
+    if result["needs_measurement"] and ait_directory is not None:
+        ait = workspaces.directory("ait", ait_directory)
+        workspaces.verify_checkout("ait", ait)
+        output = coverage_measurement.measure(ait, state["tag"], source)
+        result.update(status="coverage-measured", measurement_directory=str(output))
+    return result
+
+
 def promote(args, github=None):
     import stable_promotion
+    version = args.version.removeprefix("v")
+    decision = macos_manifest.check_stable(version)
+    if getattr(args, "resume_delivery", False):
+        # A failed promotion may already have switched COS before Pages or the server was verified.
+        if decision["stable_version"] != version:
+            raise ValueError("--resume-delivery 仅可恢复当前 COS 稳定版本的下载入口。")
+        path = ROOT / "artifacts/releases" / f"v{version}" / "state.json"
+        if not path.is_file() or json.loads(path.read_text()).get("promotion", {}).get("status") != "running":
+            raise ValueError("--resume-delivery 要求本版已有未完成的推广记录。")
+    elif decision["status"] == "skipped":
+        return decision
     return stable_promotion.execute(args, github)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="release", description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("plan", "run", "promote", "status"):
-        child = commands.add_parser(name)
+    for name in ("plan", "run", "promote", "status", "check-stable", "check-evidence", "prepare-evidence"):
+        child = commands.add_parser(name, allow_abbrev=False)
         child.add_argument("version", help="明确的正式版本号，例如 0.2.0")
-        child.add_argument("--ait-directory",
-                            help="可选：本次发布使用的 ait 工作区目录，覆盖 config.toml 的 workspaces.ait")
+        if name == "prepare-evidence":
+            mode = child.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--dry-run", action="store_true", help="只读列出缺失项，不运行测试")
+            mode.add_argument("--ait-directory", help="本版 ait 工作区绝对路径，缺本地证据时在此实测 Rust 覆盖率")
+        if name in ("plan", "run", "promote"):
+            child.add_argument("--ait-directory", required=True, help="Ait 返回的 ait 发布工作区绝对路径")
+        if name in ("plan", "promote"):
+            for project in ("ait-web", "ait-server"):
+                child.add_argument(f"--{project}-directory", required=name == "promote",
+                                   help=f"稳定推广必填，Ait 返回的 {project} 工作区绝对路径")
         if name in ("run", "promote"):
             child.add_argument("--source-workspace-id",
                                 help="可选：记录本次发布源码工作区的 Ait workspace id（wks_…），仅作溯源")
         if name == "plan":
             child.add_argument("--workflow", choices=("release", "beta", "stable"), default="release")
+        if name == "promote":
+            child.add_argument("--resume-delivery", action="store_true",
+                               help="仅手动恢复已切换 COS 的同版本未完成入口部署与验证")
         if name in ("run", "promote"):
             child.add_argument("--source-commit", help="可选的完整 SHA，需已合入 ait 的 origin/main")
             child.add_argument("--resume-rebuild", action="store_true",
@@ -831,13 +918,20 @@ def main():
             child.add_argument("--wait-seconds", type=int, default=10800)
             child.add_argument("--poll-seconds", type=int, default=15, choices=range(1, 61), metavar="1..60")
     args = parser.parse_args()
-    plan = release_plan(args.version, getattr(args, "workflow", "stable" if args.action == "promote" else "release"),
-                        getattr(args, "ait_directory", None))
     if args.action == "plan":
-        result = {"status": "plan-only", **plan}
+        result = {"status": "plan-only", **plan_from_args(args, args.workflow)}
+    elif args.action == "check-stable":
+        result = macos_manifest.check_stable(args.version.removeprefix("v"))
+    elif args.action == "check-evidence":
+        result = check_evidence(args.version.removeprefix("v"))
+    elif args.action == "prepare-evidence":
+        result = prepare_evidence(args.version.removeprefix("v"), args.ait_directory)
     elif args.action == "status":
-        path = ROOT / "artifacts/releases" / plan["tag"] / "state.json"
-        result = summary(json.loads(path.read_text())) if path.exists() else {"phase": "not-started", **plan}
+        version = args.version.removeprefix("v")
+        website.stable_version(version)
+        path = ROOT / "artifacts/releases" / f"v{version}" / "state.json"
+        result = summary(json.loads(path.read_text())) if path.exists() else {
+            "phase": "not-started", "version": version, "tag": f"v{version}"}
     else:
         if args.wait_seconds < 1:
             parser.error("--wait-seconds 必须大于 0")
