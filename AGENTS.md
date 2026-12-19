@@ -16,7 +16,7 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 
 | 项目 | 路径参数 | origin | 工作区用途 |
 | --- | --- | --- | --- |
-| ait-realease | 当前发布工作区 | `git@github.com:ait-app/ait-realease.git` | 编排与本地状态 |
+| ait-release | 当前发布工作区 | `git@github.com:ait-app/ait-release.git` | 编排与本地状态 |
 | ait | `--ait-directory "$AIT_DIR"` | `git@github.com:ait-app/ait.git` | `release <version>`，版本 PR、发布与本版证据 |
 | ait-web | `--ait-web-directory "$AIT_WEB_DIR"` | `git@github.com:ait-app/ait-web.git` | `promote <version> ait-web`，官网 PR 与部署 |
 | ait-server | `--ait-server-directory "$AIT_SERVER_DIR"` | `https://cnb.cool/ait-app/ait-server` | `promote <version> ait-server` 或独立 CNB 任务 |
@@ -28,7 +28,7 @@ GitHub finalize 已合入 `run`，不再提供独立 finalize 命令。旧 Draft
 
 ## 代码修改约定
 
-ait、ait-server、ait-web 三个仓库的任何代码修改，都必须在 Ait 中为对应仓库新建的工作区里完成：按上表用 `workspace_create` 创建本次任务的工作区，再在该工作区内编辑、提交并开 PR。本仓库 ait-realease 例外：发布协调脚本、配置与文档可直接在本 checkout 修改。
+ait、ait-server、ait-web 三个仓库的任何代码修改，都必须在 Ait 中为对应仓库新建的工作区里完成。按上表用 `workspace_create` 创建本次任务的工作区，再在该工作区内编辑、提交并开 PR。发布仓库 ait-release 的协调脚本、配置与文档可直接在本 checkout 修改。
 
 禁止隐式地绕开工作区改代码：不要直接改各仓库的主 checkout，不要把仓库克隆或复制到临时文件夹（`mktemp`、`/tmp`、随手新建的目录）后再改，也不要在临时目录里生成补丁再套回仓库。
 
