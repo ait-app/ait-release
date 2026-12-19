@@ -1,9 +1,10 @@
+import contextlib
+import io
 import os
 from pathlib import Path
 import stat
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -17,9 +18,8 @@ class CnbAccessTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.server = self.root / "custom server"
-        (self.root / "config.toml").write_text(
-            '[workspaces]\nait = "../client"\nait-server = "custom server"\nait-web = "../website"\n'
-        )
+        self.server.mkdir()
+        self.options = ["--ait-server-directory", str(self.server)]
         root_patch = patch.object(cnb, "ROOT", self.root)
         root_patch.start()
         self.addCleanup(root_patch.stop)
@@ -43,11 +43,12 @@ class CnbAccessTests(unittest.TestCase):
     def test_check_uses_server_directory_and_keeps_token_out_of_arguments(self):
         cnb.save_token("fake-token")
         with patch.dict(os.environ, {}, clear=True), \
-             patch.object(cnb.subprocess, "run", return_value=SimpleNamespace(stdout="https://cnb.cool/ait-app/ait-server\n")), \
+             patch.object(cnb.workspaces, "verify_checkout") as verify, \
              patch.object(cnb.shutil, "which", return_value="/usr/local/bin/cnb"), \
              patch.object(cnb.os, "chdir") as change_directory, \
              patch.object(cnb.os, "execvpe") as execute:
-            cnb.main(["check"])
+            cnb.main(["check", *self.options])
+        verify.assert_called_once_with("ait-server", self.server)
         change_directory.assert_called_once_with(self.server)
         executable, arguments, environment = execute.call_args.args
         self.assertEqual(executable, "/usr/local/bin/cnb")
@@ -58,10 +59,25 @@ class CnbAccessTests(unittest.TestCase):
         self.assertEqual(environment["CNB_API_ENDPOINT"], "https://api.cnb.cool")
 
     def test_wrong_repository_never_receives_credentials(self):
-        with patch.object(cnb.subprocess, "run", return_value=SimpleNamespace(stdout="https://other.example/wrong\n")), \
-             patch.object(cnb.os, "execvpe") as execute, self.assertRaises(ValueError):
+        with patch.object(cnb.workspaces, "verify_checkout", side_effect=ValueError("origin")), \
+             patch.object(cnb, "cli_environment") as environment, self.assertRaises(ValueError):
+            cnb.main([*self.options, "check"])
+        environment.assert_not_called()
+
+    def test_native_command_and_flags_are_preserved(self):
+        arguments = ["releases", "list-releases", "--repo", "ait-app/ait-server", "--help"]
+        with patch.object(cnb.workspaces, "verify_checkout"), patch.object(cnb.shutil, "which", return_value="/bin/cnb"), \
+             patch.object(cnb.os, "chdir"), patch.object(cnb.os, "execvpe") as execute:
+            cnb.main([*self.options, *arguments])
+        self.assertEqual(execute.call_args.args[1], ["/bin/cnb", *arguments])
+
+    def test_check_requires_an_absolute_server_path_and_configure_needs_no_workspace(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cnb.main(["check"])
-        execute.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "绝对路径"):
+            cnb.main(["--ait-server-directory", ".", "check"])
+        with patch.object(cnb.sys.stdin, "isatty", return_value=False), self.assertRaisesRegex(ValueError, "交互终端"):
+            cnb.main(["configure"])
 
     def test_invalid_configuration_never_becomes_an_environment_variable(self):
         for text in ("OTHER=value\n", "CNB_TOKEN=\n", "CNB_TOKEN=one\nCNB_TOKEN=two\n"):

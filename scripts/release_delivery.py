@@ -37,7 +37,7 @@ def wait(check, args):
         if value is not None:
             return value
         time.sleep(args.poll_seconds)
-    raise ValueError("等待生产发布超时；重新运行同版本 promote 恢复。")
+    raise ValueError("等待生产发布超时。请核对稳定版本，按 docs/stable-promotion.md 手动恢复入口。")
 
 
 def request(url, *, method="GET", redirects=True, ranged=False):
@@ -65,43 +65,49 @@ def website_online(plan, directory):
     return {"verified": True, "version": plan["version"], "languages": languages}
 
 
-def publish_website(directory, artifacts, state, plan, args, checkpoint):
-    promotion = state["promotion"]
-    record = promotion.setdefault("website_publication", {})
+def check_website_publication(directory, state):
+    """Check a prepared website again before resuming COS writes or publishing a PR."""
+    record = state["promotion"].get("website_publication", {})
     changes = state["website"]["files"]
-    # A clean recorded branch/commit can be adopted after a crash between commit and checkpoint.
     for name, patch in changes.items():
         if website.digest((directory / name).read_text()) != patch["after"]:
             raise ValueError("官网文件已偏离本次已验证内容，保留当前工作区。")
-    branch = record.setdefault("branch", f"release/stable-{plan['version']}")
-    if git(directory, "branch", "--show-current") not in ("main", branch):
-        raise ValueError("官网不在 main 或本次发布分支，保留当前工作区。")
+    current = git(directory, "branch", "--show-current")
+    head = git(directory, "rev-parse", "HEAD")
+    entries = git(directory, "status", "--porcelain", "--untracked-files=normal").splitlines()
+    if any(line[:2] != " M" or line[3:] not in changes for line in entries):
+        raise ValueError("官网存在本次下载入口之外的改动，保留工作区。")
+    base = state["website"]["base_commit"]
+    if record.get("commit"):
+        if entries or head not in (record["commit"], record.get("merge_commit")):
+            raise ValueError("官网 HEAD 或工作区内容与已验证的发布提交不一致。")
+        if not record.get("merge_commit") and record["needs_pr"] and current != record["branch"]:
+            raise ValueError("官网不在本次发布分支，保留当前工作区。")
+    elif head != base:
+        # A crash between commit and checkpoint can leave our one verified commit on the PR branch.
+        if (entries or current != record.get("branch") or git(directory, "rev-parse", "HEAD^") != base
+                or not set(git(directory, "diff", "--name-only", base, head).splitlines()) <= set(changes)):
+            raise ValueError("官网发布分支包含编排之外的提交，保留现状。")
+    return current, head, entries
+
+
+def publish_website(directory, artifacts, state, plan, args, checkpoint):
+    current, head, entries = check_website_publication(directory, state)
+    record = state["promotion"].setdefault("website_publication", {})
+    # Use the Ait branch directly. A detached worktree only needs a branch if a PR is necessary.
+    branch = record.setdefault("branch", current if current and current != website.BRANCH
+                               else f"release/stable-{plan['version']}")
     checkpoint()
     if not record.get("commit"):
-        status = git(directory, "status", "--porcelain", "--untracked-files=normal")
-        entries = status.splitlines()
-        if any(line[:2] != " M" or line[3:] not in changes for line in entries):
-            raise ValueError("官网存在本次下载入口之外的改动，保留工作区。")
-        head = git(directory, "rev-parse", "HEAD")
-        current = git(directory, "branch", "--show-current")
-        if status:
-            if head != state["website"]["base_commit"]:
-                raise ValueError("官网基线已变化，停止提交下载入口。")
-            if current == "main":
+        if entries:
+            if not current or current == website.BRANCH:
                 command(["git", "switch", "-c", branch], cwd=directory)
             elif current != branch:
                 raise ValueError("官网不在本次发布分支，保留现有分支。")
             command(["git", "add", "--", *[line[3:] for line in entries]], cwd=directory)
             command(["git", "commit", "-m", f"docs: promote stable downloads to {plan['version']}"], cwd=directory)
             head = git(directory, "rev-parse", "HEAD")
-        elif current != "main" and current != branch:
-            raise ValueError("官网不在 main 或本次发布分支。")
-        if not status and current == branch and head != state["website"]["base_commit"]:
-            changed = git(directory, "diff", "--name-only", state["website"]["base_commit"], head).splitlines()
-            if (git(directory, "rev-parse", "HEAD^") != state["website"]["base_commit"]
-                    or not set(changed) <= set(changes)):
-                raise ValueError("官网发布分支包含编排之外的提交，保留现状。")
-        record.update(commit=head, needs_pr=current == branch or bool(status))
+        record.update(commit=head, needs_pr=head != state["website"]["base_commit"])
         checkpoint()
     if git(directory, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("官网存在未提交改动，停止部署。")
@@ -153,7 +159,7 @@ def publish_website(directory, artifacts, state, plan, args, checkpoint):
             if not runs or any(item.get("status") != "COMPLETED" for item in runs):
                 return None
             if any(item.get("conclusion") not in ("SUCCESS", "SKIPPED", "NEUTRAL") for item in runs):
-                raise ValueError("官网 PR 检查失败；修复后重跑 promote。")
+                raise ValueError("官网 PR 检查失败。修复后请按 docs/stable-promotion.md 手动恢复入口。")
             return pr
         pr = wait(checks, args)
         if pr["state"] != "MERGED":
@@ -168,10 +174,8 @@ def publish_website(directory, artifacts, state, plan, args, checkpoint):
         record["merge_commit"] = record["commit"]
         checkpoint()
 
-    if git(directory, "branch", "--show-current") == branch:
-        command(["git", "switch", "main"], cwd=directory)
     git(directory, "fetch", "origin", "main")
-    git(directory, "merge", "--ff-only", "origin/main")
+    git(directory, "merge-base", "--is-ancestor", record["merge_commit"], "origin/main")
 
     def deployed():
         runs = gh_json("api", f"repos/{WEB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha={record['merge_commit']}&per_page=100")["workflow_runs"]
@@ -189,7 +193,7 @@ def publish_website(directory, artifacts, state, plan, args, checkpoint):
         return {"workflow_url": run["html_url"], "commit": record["merge_commit"]}
     deployment = wait(deployed, args)
     verified = wait(lambda: website_online(plan, directory), args)
-    record.update(deployment, online=verified)
+    record.update(workflow_url=deployment["workflow_url"], online=verified)
     checkpoint()
     return {**deployment, **verified, "pr_url": record.get("pr_url")}
 

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -167,10 +168,10 @@ class ReleaseFlowTests(unittest.TestCase):
         self.ait = self.parent / "client source"
         self.web = self.parent / "website checkout"
         self.server = self.parent / "server"
-        self.origins = {self.ait: "ait", self.web: "ait-web", self.server: "ait-server"}
-        (self.root / "config.toml").write_text(
-            '[workspaces]\nait = "../client source"\nait-server = "../server"\nait-web = "../website checkout"\n'
-        )
+        self.ait.mkdir()
+        self.ait_options = ["--ait-directory", str(self.ait)]
+        self.stable_options = [*self.ait_options, "--ait-web-directory", str(self.web),
+                               "--ait-server-directory", str(self.server)]
         (self.root / "config").mkdir()
         (self.root / "config/cos.json").write_text(json.dumps(release.cos_upload.target()))
         for target in (release, release.cos_upload):
@@ -184,10 +185,10 @@ class ReleaseFlowTests(unittest.TestCase):
         login.write_text(self.original_login)
         self.events = []
         self.cos_checks = []
-        self.plan = release.release_plan("0.2.0")
+        self.plan = release.release_plan("0.2.0", ait_directory=self.ait)
         self.github = FakeGitHub(self.plan, self.events)
         self.args = SimpleNamespace(version="0.2.0", source_commit=SHA, wait_seconds=30, poll_seconds=1,
-                                    continue_release=False)
+                                    continue_release=False, ait_directory=self.ait)
         self.tag_exists = False
         self.tag_commit = SHA
         self.fail_cos = False
@@ -199,11 +200,9 @@ class ReleaseFlowTests(unittest.TestCase):
         self.fail_manifest = False
         self.published_with = None
         self.evidence = True
+        self.stable_check = {"stable_version": "0.1.9", "status": "promotion-needed"}
 
     def git(self, directory, *arguments):
-        if arguments == ("remote", "get-url", "origin"):
-            name = self.origins[directory]
-            return release.REPOS[name] + ".git"
         if arguments == ("branch", "--show-current"):
             return "master" if directory == self.server else "main"
         if arguments[0] == "status":
@@ -241,12 +240,6 @@ class ReleaseFlowTests(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(links)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    def prepare(self, directory, state, plan):
-        if state.get("website"):
-            website.validate_current(directory, state["website"]["files"])
-        else:
-            state["website"] = {"base_commit": SHA, "files": website.prepare(directory, plan["version"], plan["cos_url"])}
 
     def cos(self, args, plan=None, *, public=True):
         if args.command == "check":
@@ -296,10 +289,11 @@ class ReleaseFlowTests(unittest.TestCase):
         with patch.object(release, "git", side_effect=self.git), \
              patch.object(release, "command", side_effect=self.command), \
              patch.object(release, "verify_source", side_effect=source_error), \
-             patch.object(release, "prepare_website", side_effect=self.prepare), \
+             patch.object(release.workspaces, "verify_checkout") as verify_checkout, \
              patch.object(release.cos_upload, "remote_operation", side_effect=self.cos), \
              patch.object(release.cos_upload, "check_public_url", side_effect=self.public_check), \
              patch.object(release.macos_manifest, "verify_beta", side_effect=self.verify_beta), \
+             patch.object(release.macos_manifest, "check_stable", return_value=self.stable_check), \
              patch.object(release.macos_manifest, "publish", side_effect=self.manifest), \
              patch.object(release_delivery, "publish_website", side_effect=self.deliver_website), \
              patch.object(release_delivery, "verify_server", side_effect=self.deliver_server), \
@@ -309,8 +303,14 @@ class ReleaseFlowTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("# v0.2.0 覆盖率实测与生产协议验收证据\n\n" + f"源码 commit {SHA}\n" + "证据 " * 400)
             if promote:
-                return release.promote(self.args, self.github)
-            return release.execute(self.args, self.github)
+                args = SimpleNamespace(**vars(self.args), ait_web_directory=self.web, ait_server_directory=self.server)
+                result = release.promote(args, self.github)
+                self.assertEqual([call.args for call in verify_checkout.call_args_list],
+                                 [("ait", self.args.ait_directory), ("ait-web", self.web), ("ait-server", self.server)])
+            else:
+                result = release.execute(self.args, self.github)
+                verify_checkout.assert_called_once_with("ait", self.args.ait_directory)
+            return result
 
     def test_invalid_ios_source_stops_before_tag_publish_and_download(self):
         with self.assertRaisesRegex(ValueError, "iOS 版本"):
@@ -537,7 +537,7 @@ class ReleaseFlowTests(unittest.TestCase):
 
 
     def test_plan_is_offline_and_does_not_create_state(self):
-        with patch.object(sys, "argv", ["release", "plan", "0.2.0"]), \
+        with patch.object(sys, "argv", ["release", "plan", "0.2.0", *self.ait_options]), \
              patch.object(release, "command", side_effect=AssertionError("external command")), \
              contextlib.redirect_stdout(io.StringIO()):
             release.main()
@@ -545,11 +545,58 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.plan["workflow"], "release")
         self.assertNotIn("pause-before-finalize", self.plan["steps"])
         self.assertNotIn("website_checks", self.plan)
+        self.assertNotIn("website_directory", self.plan)
+        self.assertNotIn("server_directory", self.plan)
+        self.assertNotIn("config_file", self.plan)
 
-    def test_ait_directory_override_is_used_and_recorded_as_source_workspace(self):
+    def test_commands_require_only_their_own_explicit_directories(self):
+        for args in (["plan"], ["run"], ["promote", *self.ait_options],
+                     ["promote", *self.stable_options[:-2]]):
+            with self.subTest(args=args), patch.object(sys, "argv", ["release", args[0], "0.2.0", *args[1:]]), \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                release.main()
+        for options, problem in ((self.ait_options, "ait-web-directory"),
+                                 (self.stable_options[:-2], "ait-server-directory"),
+                                 ([*self.stable_options[:-1], "."], "绝对路径"),
+                                 ([*self.stable_options[:-1], str(self.web)], "独立")):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, problem), \
+                 patch.object(sys, "argv", ["release", "plan", "0.2.0", "--workflow", "stable", *options]):
+                release.main()
+        self.assertFalse((self.root / "artifacts").exists())
+
+    def test_status_needs_no_checkout_or_plan_even_for_new_versions(self):
+        self.execute()
+        self.ait.rename(self.parent / "archived")
+        for tag, phase in (("v0.2.0", "release-complete"), ("0.2.1", "not-started")):
+            with patch.object(sys, "argv", ["release", "status", tag]), \
+                 patch.object(release, "release_plan", side_effect=AssertionError("unexpected plan")), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                release.main()
+            self.assertEqual(json.loads(output.getvalue())["phase"], phase)
+
+    def test_legacy_status_never_suggests_a_relative_checkout(self):
+        state = {"version": "0.2.0", "source_workspace": {"path": "legacy/client"},
+                 "source_commit": SHA, "rebuild": True}
+        result = release.summary(state)
+        for key in ("resume_command", "promote_command"):
+            self.assertIn('--ait-directory "${AIT_DIR:?}"', result[key])
+            self.assertNotIn("legacy/client", result[key])
+            self.assertTrue(result[key].endswith(f"--source-commit {SHA} --resume-rebuild"))
+
+    def test_stable_plan_uses_explicit_paths_and_shell_quotes_its_command(self):
+        self.web = self.web.rename(self.parent / "site's $(dir)")
+        options = [*self.ait_options, "--ait-web-directory", str(self.web), "--ait-server-directory", str(self.server)]
+        with patch.object(sys, "argv", ["release", "plan", "v0.2.0", "--workflow", "stable", *options]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            release.main()
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["website_directory"], str(self.web))
+        self.assertEqual(plan["server_download_check_directory"], str(self.server / "web"))
+        self.assertEqual(shlex.split(plan["promote_command"]), ["./scripts/release", "promote", "0.2.0", *options])
+
+    def test_ait_directory_is_used_and_recorded_as_source_workspace(self):
         other = self.parent / "release workspace"
         other.mkdir()
-        self.origins[other] = "ait"
         self.args.ait_directory = other
         self.args.source_workspace_id = "wks_076252338843cd00"
         result = self.execute()
@@ -563,8 +610,14 @@ class ReleaseFlowTests(unittest.TestCase):
         del self.args.source_workspace_id
         result = self.execute()
         self.assertEqual(result["source_workspace"]["id"], "wks_1")
+        replacement = self.parent / "new worktree"
+        replacement.mkdir()
+        self.args.ait_directory = replacement
+        result = self.execute()
+        self.assertIsNone(result["source_workspace"]["id"])
+        self.assertEqual(result["source_workspace"]["path"], str(replacement))
 
-    def test_plan_uses_the_ait_directory_override_and_rejects_a_missing_path(self):
+    def test_plan_uses_the_ait_directory_and_rejects_a_missing_path(self):
         other = self.parent / "release workspace"
         other.mkdir()
         self.assertEqual(release.release_plan("0.2.0", ait_directory=other)["ait_directory"], str(other))
@@ -591,8 +644,9 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertFalse(result["github_release"]["prerelease"])
         self.assertEqual(self.github.latest, "v0.2.0")
         self.assertNotIn("continue_command", result)
-        self.assertEqual(result["promote_command"], "./scripts/release promote 0.2.0")
-        self.assertEqual(result["resume_command"], "./scripts/release run 0.2.0")
+        self.assertIn('--ait-web-directory "${AIT_WEB_DIR:?}"', result["promote_command"])
+        self.assertIn('--ait-server-directory "${AIT_SERVER_DIR:?}"', result["promote_command"])
+        self.assertEqual(shlex.split(result["resume_command"]), ["./scripts/release", "run", "0.2.0", *self.ait_options])
         self.assertEqual(len(result["assets"]), 9)
         self.assertEqual(self.cos_checks, list(release.mirrored_assets(self.plan)))
         self.assertLess(self.events.index("download"), self.events.index("github-finalize"))
@@ -700,6 +754,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.execute()
         self.events.clear()
         result = self.execute(promote=True)
+        self.assertEqual(shlex.split(result["promote_command"]),
+                         ["./scripts/release", "promote", "0.2.0", *self.stable_options])
         self.assertEqual(result["phase"], "stable-complete")
         self.assertFalse(result["github_release"]["prerelease"])
         self.assertEqual(result["promotion"]["status"], "complete")
@@ -715,6 +771,107 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn(self.plan["cos_url"], (self.web / website.SITE).read_text())
         self.assertIn(self.plan["cos_url"], (self.server / server_download.LOGIN).read_text())
 
+    def test_check_stable_and_promote_skip_before_credential_state_or_workspace_access(self):
+        for current in ("0.2.0", "0.3.0"):
+            decision = {"stable_version": current, "version": "0.2.0", "status": "skipped"}
+            for action, flags in (("check-stable", []), ("promote", self.stable_options)):
+                with self.subTest(current=current, action=action), \
+                     patch.object(sys, "argv", ["release", action, "v0.2.0", *flags]), \
+                     patch.object(release.macos_manifest, "check_stable", return_value=decision) as check, \
+                     patch.object(release, "prepare_artifacts", side_effect=AssertionError("unexpected promotion")), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    release.main()
+                check.assert_called_once_with("0.2.0")
+                self.assertEqual(json.loads(output.getvalue()), decision)
+        self.assertFalse((self.root / "artifacts/releases/v0.2.0").exists())
+
+    def test_release_evidence_check_is_read_only_and_uses_the_promotion_gate(self):
+        self.execute()
+        directory = self.root / "artifacts/releases/v0.2.0"
+        original = (directory / "state.json").read_bytes()
+        self.events.clear()
+        with self.assertRaisesRegex(ValueError, "coverage-evidence.md"):
+            release.check_evidence("0.2.0", self.github)
+        evidence = directory / promotion_evidence.EVIDENCE_FILE
+        evidence.write_text(SHA + "measured results\n" * 200)
+        with patch.object(sys, "argv", ["release", "check-evidence", "v0.2.0"]), \
+             patch.object(release, "GitHub", return_value=self.github), contextlib.redirect_stdout(io.StringIO()) as output:
+            release.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["status"], "evidence-verified")
+        self.assertEqual(result["source_commit"], SHA)
+        self.github.value["body"] = EVIDENCE_NOTES.replace(SHA, "b" * 40)
+        with self.assertRaisesRegex(ValueError, "commit"):
+            release.check_evidence("0.2.0", self.github)
+        self.github.value["draft"] = True
+        with self.assertRaisesRegex(ValueError, "已公开"):
+            release.check_evidence("0.2.0", self.github)
+        self.assertEqual((directory / "state.json").read_bytes(), original)
+        self.assertEqual(self.events, [])
+
+    def test_promotion_can_measure_missing_evidence_and_continue_the_same_release(self):
+        self.execute()
+        self.github.value["body"] = "Original notes"
+        directory = self.root / "artifacts/releases/v0.2.0"
+        state = (directory / "state.json").read_bytes()
+        self.events.clear()
+        with patch.object(release, "GitHub", return_value=self.github), \
+             patch.object(release.workspaces, "verify_checkout") as checkout, \
+             patch.object(release.coverage_measurement, "measure", return_value=self.ait / ".tmp") as measure:
+            def prepare(*flags):
+                with patch.object(sys, "argv", ["release", "prepare-evidence", "v0.2.0", *flags]), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    release.main()
+                return json.loads(output.getvalue())
+
+            plan = prepare("--dry-run")
+            self.assertEqual(plan["status"], "evidence-needed")
+            self.assertTrue(plan["needs_measurement"])
+            self.assertTrue(plan["needs_notes"])
+            checkout.assert_not_called()
+            measure.assert_not_called()
+            result = prepare(*self.ait_options)
+            self.assertEqual(result["status"], "coverage-measured")
+            self.assertEqual(result["measurement_directory"], str(self.ait / ".tmp"))
+            checkout.assert_called_once_with("ait", self.ait)
+            # Measurements alone must not authorize promotion. The agent completes both deliverables.
+            with self.assertRaisesRegex(ValueError, "coverage-evidence.md"):
+                release.check_evidence("0.2.0", self.github)
+            Path(result["evidence_file"]).write_text(SHA + "measured results\n" * 200)
+            notes = prepare(*self.ait_options)
+            self.assertFalse(notes["needs_measurement"])
+            self.assertTrue(notes["needs_notes"])
+            self.github.value["body"] += "\n" + EVIDENCE_NOTES
+            self.assertEqual(prepare(*self.ait_options)["status"], "evidence-verified")
+            measure.assert_called_once_with(self.ait, "v0.2.0", SHA)
+        self.assertEqual((directory / "state.json").read_bytes(), state)
+        self.assertEqual(self.events, [])
+        self.evidence = False  # Use the evidence from the repair, not the test fixture.
+        self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
+        self.assertNotIn("push-tag", self.events)
+
+    def test_repair_checks_source_and_does_not_substitute_notes_for_missing_measurements(self):
+        self.execute()
+        directory = self.root / "artifacts/releases/v0.2.0"
+        result = release.prepare_evidence("0.2.0", None, self.github)
+        self.assertTrue(result["needs_measurement"])
+        self.assertFalse(result["needs_notes"])
+        path = Path(result["evidence_file"])
+        path.write_text(SHA)
+        self.assertTrue(release.prepare_evidence("0.2.0", None, self.github)["needs_measurement"])
+        with patch.object(release.coverage_measurement, "measure") as measure:
+            path.write_text("b" * 40 + "another commit\n" * 200)
+            with self.assertRaisesRegex(ValueError, "commit"):
+                release.prepare_evidence("0.2.0", self.ait, self.github)
+            path.unlink()
+            (directory / "BUILD-INFO.json").write_text(json.dumps({**self.github.info, "sourceCommit": "b" * 40}))
+            with self.assertRaisesRegex(ValueError, "BUILD-INFO"):
+                release.prepare_evidence("0.2.0", self.ait, self.github)
+            self.github.value["draft"] = True
+            with self.assertRaisesRegex(ValueError, "已公开"):
+                release.prepare_evidence("0.2.0", self.ait, self.github)
+            measure.assert_not_called()
+
     def test_promotion_waits_for_active_cos_writers_before_the_stable_manifest(self):
         self.execute()
         self.github.active = [{"id": 456, "html_url": "https://github.com/ait-app/ait/actions/runs/456"}]
@@ -724,6 +881,22 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertNotIn("manifest:latest", self.events)
         self.github.active = []
         self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
+
+    def test_promotion_stops_if_either_remote_tip_moves_before_stable_writes(self):
+        self.execute()
+        original = self.git
+        for checkout in (self.web, self.server):
+            def moved(directory, *args):
+                if directory == checkout and args == ("rev-parse", "FETCH_HEAD"):
+                    return "b" * 40
+                return original(directory, *args)
+
+            with self.subTest(checkout=checkout), patch.object(self, "git", side_effect=moved), \
+                 self.assertRaisesRegex(ValueError, "HEAD 与 origin/"):
+                self.execute(promote=True)
+        self.assertNotIn("manifest:latest", self.events)
+        self.assertEqual((self.web / website.SITE).read_text(), self.original[website.SITE])
+        self.assertEqual((self.server / server_download.LOGIN).read_text(), self.original_login)
 
     def test_promotion_requires_a_verified_beta_delivery(self):
         self.fail_beta = True
@@ -755,9 +928,20 @@ class ReleaseFlowTests(unittest.TestCase):
         state = json.loads((self.root / "artifacts/releases/v0.2.0/state.json").read_text())
         self.assertNotEqual(state["phase"], "stable-complete")
         self.assertNotEqual(state["promotion"].get("status"), "complete")
-        self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
+        self.stable_check = {"stable_version": "0.2.0", "status": "skipped"}
+        self.args.resume_delivery = True
+        with patch.object(release.macos_manifest, "verify_stable", return_value={"version": "0.2.0"}) as verify:
+            self.assertEqual(self.execute(promote=True)["phase"], "stable-complete")
+        verify.assert_called_once()
+        self.assertEqual(self.events.count("manifest:latest"), 1)
+        self.assertEqual(self.events.count("cos-credentials"), 1)
         self.assertEqual(self.events.count("push-tag"), 1)
         self.assertEqual(self.installer_downloads(), [])
+        with self.assertRaisesRegex(ValueError, "未完成"):
+            self.execute(promote=True)
+        self.stable_check["stable_version"] = "0.3.0"
+        with self.assertRaisesRegex(ValueError, "当前 COS"):
+            self.execute(promote=True)
 
     def test_promotion_requires_measured_evidence_in_the_release_notes(self):
         self.execute()
@@ -794,18 +978,19 @@ class ReleaseFlowTests(unittest.TestCase):
 
     def test_cli_has_distinct_workflows_and_rejects_continue(self):
         for action in ("run", "promote"):
-            with patch.object(sys, "argv", ["release", action, "0.2.0"]), \
+            options = self.stable_options if action == "promote" else self.ait_options
+            with patch.object(sys, "argv", ["release", action, "0.2.0", *options]), \
                  patch.object(release, "execute", return_value={}) as beta, \
                  patch.object(release, "promote", return_value={}) as stable, \
                  contextlib.redirect_stdout(io.StringIO()):
                 release.main()
             self.assertEqual(beta.call_count, int(action == "run"))
             self.assertEqual(stable.call_count, int(action == "promote"))
-        with patch.object(sys, "argv", ["release", "run", "0.2.0", "--required-assets"]), \
+        with patch.object(sys, "argv", ["release", "run", "0.2.0", *self.ait_options, "--required-assets"]), \
              patch.object(release, "execute", return_value={}) as legacy, contextlib.redirect_stdout(io.StringIO()):
             release.main()
         legacy.assert_called_once()
-        with patch.object(sys, "argv", ["release", "run", "0.2.0", "--continue"]), \
+        with patch.object(sys, "argv", ["release", "run", "0.2.0", *self.ait_options, "--continue"]), \
              contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             release.main()
 
@@ -866,7 +1051,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.events.clear()
         result = self.execute()
         self.assertEqual(result["phase"], "release-complete")
-        self.assertEqual(result["resume_command"], "./scripts/release run 0.2.0")
+        self.assertEqual(shlex.split(result["resume_command"]), ["./scripts/release", "run", "0.2.0", *self.ait_options])
         self.assertNotIn("finalize_command", result)
         self.assertNotIn("finalize_command", json.loads(path.read_text()))
         self.assertFalse(result["github_release"]["draft"])
@@ -890,13 +1075,14 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertNotIn("manifest:latest", self.events)
 
     def test_release_plan_includes_github_finalization_and_independent_cos_stable_plan(self):
-        plan = release.release_plan("0.2.0")
+        plan = release.release_plan("0.2.0", ait_directory=self.ait)
         self.assertIn("finalize-github-release-and-latest", plan["steps"])
         self.assertEqual(plan["steps"][-1], "release-complete")
         self.assertNotIn("finalize_command", plan)
         self.assertNotIn("website_checks", plan)
-        self.assertEqual(release.release_plan("0.2.0", "beta")["workflow"], "release")
-        stable_plan = release.release_plan("0.2.0", "stable")
+        self.assertEqual(release.release_plan("0.2.0", "beta", self.ait)["workflow"], "release")
+        stable_plan = release.release_plan("0.2.0", "stable", self.ait,
+                                           ait_web_directory=self.web, ait_server_directory=self.server)
         self.assertFalse(any("github" in step for step in stable_plan["steps"]))
 
     def test_removed_finalize_command_and_plan_are_rejected(self):
@@ -987,7 +1173,14 @@ class ReleaseFlowTests(unittest.TestCase):
         run("init", "--bare", "-b", "main", str(origin), cwd=self.parent)
         run("remote", "add", "origin", str(origin))
         run("push", "origin", "main")
+        primary = self.web
+        self.web = self.parent / "website worktree"
+        run("worktree", "add", "-b", "ait-promotion", str(self.web))
         state = {}
+        release.prepare_website(self.web, state, self.plan)
+        self.assertEqual(run("branch", "--show-current", cwd=self.web), "ait-promotion")
+        self.assertEqual(run("branch", "--show-current", cwd=primary), "main")
+        run("switch", "--detach", "origin/main", cwd=self.web)
         release.prepare_website(self.web, state, self.plan)
         (self.web / website.SITE).write_text(state["website"]["files"][website.SITE]["content"])
         release.prepare_website(self.web, state, self.plan)
@@ -996,6 +1189,7 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "编排之外"):
             release.prepare_website(self.web, state, self.plan)
         self.assertEqual(unrelated.read_text(), "keep this")
+        self.assertEqual(run("status", "--porcelain", cwd=primary), "")
 
 
 class CosUploadRunTests(unittest.TestCase):

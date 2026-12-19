@@ -141,14 +141,33 @@ class ServerDownloadTests(unittest.TestCase):
         git("init", "--bare", "-b", "master", str(origin))
         git("remote", "add", "origin", str(origin))
         git("push", "origin", "master")
+        primary = self.root
+        self.root = primary.parent / "server worktree"
+        self.login = self.root / server.LOGIN
+        git("worktree", "add", "-b", "promotion-checks", str(self.root), "origin/master")
+        git("commit", "--allow-empty", "-m", "new tip", cwd=primary)
+        git("push", "origin", "master", cwd=primary)
         state = {}
         plan = {"version": "0.2.0", "cos_url": URL}
+        with self.assertRaisesRegex(ValueError, "HEAD 与 origin/master"):
+            release.prepare_server_download(self.root, state, plan)
+        self.assertEqual(state, {})
+        git("fetch", "origin", "refs/heads/master", cwd=self.root)
+        git("switch", "--detach", "FETCH_HEAD", cwd=self.root)
         release.prepare_server_download(self.root, state, plan)
+        self.assertEqual(state["server_download"]["base_commit"], git("rev-parse", "HEAD", cwd=primary))
         server.apply(self.root, state["server_download"]["files"])
         release.prepare_server_download(self.root, state, plan)
-        git("add", server.LOGIN)
+        git("add", server.LOGIN, cwd=self.root)
         with self.assertRaisesRegex(ValueError, "已暂存"):
             release.prepare_server_download(self.root, state, plan)
+        self.assertIn(URL, self.login.read_text())
+        self.assertEqual(git("status", "--porcelain", cwd=primary), "")
+        git("commit", "--allow-empty", "-m", "new server commit", cwd=primary)
+        git("push", "origin", "master", cwd=primary)
+        with self.assertRaisesRegex(ValueError, "HEAD 与 origin/master"):
+            release.prepare_server_download(self.root, state, plan)
+        self.assertEqual(git("branch", "--show-current", cwd=self.root), "")
         self.assertIn(URL, self.login.read_text())
 
 

@@ -22,11 +22,11 @@ def execute(args, github=None):
     # published, prepared or switched before this check passes.
     promotion["evidence"] = promotion_evidence.verify(directory, plan, ready, state["source_commit"])
     web, server = (Path(plan[key]) for key in ("website_directory", "server_directory"))
-    for name, path in (("ait-web", web), ("ait-server", server)):
-        if release.git(path, "remote", "get-url", "origin").removesuffix(".git").rstrip("/") != release.REPOS[name]:
-            raise ValueError(f"{name} 的工作目录或 origin 与约定不符。")
     # Reuse our recorded website commit on resume; do not reinterpret it as user edits.
-    if not promotion.get("website_publication"):
+    if promotion.get("website_publication"):
+        release_delivery.check_website_publication(web, state)
+        state["website"]["directory"] = str(web)
+    else:
         release.prepare_website(web, state, plan)
     release.prepare_server_download(server, state, plan)
     release.save_state(directory, state)
@@ -45,8 +45,11 @@ def execute(args, github=None):
     if active:
         raise ValueError("ait 仍有运行中的 release.yml 或 cos-upload.yml 运行，可能同时改写 latest-macos.json；"
                          f"等待其结束后重跑 promote：{', '.join(run.get('html_url', str(run.get('id'))) for run in active)}")
-    state["macos_manifest"] = release.macos_manifest.publish(directory, plan["version"], release.ROOT / ".env.cos",
-                                                             channel="latest", verified=verified)
+    if getattr(args, "resume_delivery", False):
+        state["macos_manifest"] = release.macos_manifest.verify_stable(directory, plan["version"], verified)
+    else:
+        state["macos_manifest"] = release.macos_manifest.publish(directory, plan["version"], release.ROOT / ".env.cos",
+                                                                 channel="latest", verified=verified)
     state["phase"] = "stable-manifest-verified"
     release.save_state(directory, state)
 
